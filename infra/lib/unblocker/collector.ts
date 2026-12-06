@@ -16,7 +16,6 @@ import type {
   FailedIssue,
   FailedPullRequest,
   FailureSnapshot,
-  RepoFailureData,
 } from "./types";
 
 const s3 = new S3Client({});
@@ -61,8 +60,18 @@ async function githubRequest(
   return response;
 }
 
-async function getTaskMetadata(metadataKey: string): Promise<TaskMetadata | null> {
+interface S3ReadCounts {
+  listAttempted: number;
+  listSucceeded: number;
+  getAttempted: number;
+  getSucceeded: number;
+}
+
+type CandidateStatus = "failed" | "waiting";
+
+async function getTaskMetadata(metadataKey: string, counts: S3ReadCounts): Promise<TaskMetadata | null> {
   try {
+    counts.getAttempted++;
     const result = await s3.send(
       new GetObjectCommand({
         Bucket: ARTIFACTS_BUCKET,
@@ -70,6 +79,7 @@ async function getTaskMetadata(metadataKey: string): Promise<TaskMetadata | null
       })
     );
 
+    counts.getSucceeded++;
     if (!result.Body) return null;
 
     const content = await result.Body.transformToString();
@@ -80,106 +90,78 @@ async function getTaskMetadata(metadataKey: string): Promise<TaskMetadata | null
   }
 }
 
-interface TaskRef {
-  task_id: string;
-  created_at: string;
-}
+async function findLatestTasks(
+  repo: string,
+  candidates: Map<number, CandidateStatus>,
+  counts: S3ReadCounts
+): Promise<Map<number, TaskMetadata>> {
+  const latest = new Map<number, TaskMetadata>();
+  if (!candidates.size) return latest;
 
-async function findLastTaskForIssue(
-  repoSlug: string,
-  issueNumber: number,
-  status: "failed" | "waiting"
-): Promise<TaskRef | null> {
+  let continuationToken: string | undefined;
   try {
-    const prefix = `tasks/${repoSlug}/`;
-    let continuationToken: string | undefined;
-    let latestTask: TaskRef | null = null;
-
     do {
-      const listResult = await s3.send(
-        new ListObjectsV2Command({
-          Bucket: ARTIFACTS_BUCKET,
-          Prefix: prefix,
-          ContinuationToken: continuationToken,
-          MaxKeys: 1000,
-        })
-      );
+      counts.listAttempted++;
+      const page = await s3.send(new ListObjectsV2Command({
+        Bucket: ARTIFACTS_BUCKET,
+        Prefix: `tasks/${repo}/`,
+        ContinuationToken: continuationToken,
+        MaxKeys: 1000,
+      }));
+      counts.listSucceeded++;
 
-      if (!listResult.Contents) break;
+      for (const { Key } of page.Contents ?? []) {
+        if (!Key?.endsWith("/metadata.json")) continue;
+        const task = await getTaskMetadata(Key, counts);
+        if (!task || !candidates.has(task.issue_number) || candidates.get(task.issue_number) !== task.status) continue;
 
-      const metadataKeys = listResult.Contents.filter((obj: any) =>
-        obj.Key?.endsWith("/metadata.json")
-      ).map((obj: any) => obj.Key!);
-
-      for (const metadataKey of metadataKeys) {
-        const metadata = await getTaskMetadata(metadataKey);
-        if (!metadata) continue;
-
-        if (
-          metadata.issue_number === issueNumber &&
-          (status === "failed"
-            ? metadata.status === "failed"
-            : metadata.status === "waiting")
-        ) {
-          if (
-            !latestTask ||
-            new Date(metadata.created_at) > new Date(latestTask.created_at)
-          ) {
-            latestTask = {
-              task_id: metadata.task_id,
-              created_at: metadata.created_at,
-            };
-          }
+        const previous = latest.get(task.issue_number);
+        if (!previous || new Date(task.created_at) > new Date(previous.created_at)) {
+          latest.set(task.issue_number, task);
         }
       }
-
-      continuationToken = listResult.NextContinuationToken;
+      continuationToken = page.NextContinuationToken;
     } while (continuationToken);
-
-    return latestTask;
   } catch (error) {
-    console.error(
-      `Failed to find last task for ${repoSlug}#${issueNumber}:`,
-      error
-    );
-    return null;
+    console.error(`Failed to list tasks for ${repo}:`, error);
+    // A later page may have the actual latest task.
+    latest.clear();
   }
+  return latest;
 }
 
-async function getTaskErrorInfo(
-  repoSlug: string,
-  taskId: string
-): Promise<{ error_excerpt: string | null; error_category: string | null; exit_code: number | null }> {
-  try {
-    const metadataKey = `tasks/${repoSlug}/${taskId}/metadata.json`;
-    const metadata = await getTaskMetadata(metadataKey);
+function failureDetails(task: TaskMetadata | undefined) {
+  return {
+    last_failure_task_id: task?.task_id ?? null,
+    last_error_excerpt: typeof task?.error_message === "string" && task.error_message
+      ? task.error_message.substring(0, 200) : null,
+    error_category: task?.failure_category ?? null,
+  };
+}
 
-    if (!metadata) {
-      return { error_excerpt: null, error_category: null, exit_code: null };
-    }
+interface LabeledItem {
+  number: number;
+  title: string;
+  labels: Array<{ name: string }>;
+  body: string;
+  html_url: string;
+  created_at: string;
+  updated_at: string;
+  pull_request?: unknown;
+}
 
-    // Get first 200 chars of error message
-    const errorExcerpt = metadata.error_message
-      ? metadata.error_message.substring(0, 200)
-      : null;
-
-    return {
-      error_excerpt: errorExcerpt,
-      error_category: metadata.failure_category ?? null,
-      exit_code: null, // Could read from manifest.json if needed
-    };
-  } catch (error) {
-    console.error(`Failed to get task error info for ${taskId}:`, error);
-    return { error_excerpt: null, error_category: null, exit_code: null };
-  }
+interface PullRequest extends LabeledItem {
+  state: string;
+  head: { sha: string };
+  mergeable: boolean | null;
 }
 
 async function getAllIssuesWithLabel(
   repo: string,
   label: string,
   token: string
-): Promise<any[]> {
-  let allIssues: any[] = [];
+): Promise<LabeledItem[]> {
+  const items = new Map<number, LabeledItem>();
   let page = 1;
 
   while (page <= 10) {
@@ -194,7 +176,7 @@ async function getAllIssuesWithLabel(
       const issues = await response.json();
       if (!Array.isArray(issues) || issues.length === 0) break;
 
-      allIssues = [...allIssues, ...issues];
+      for (const item of issues) items.set(item.number, item);
 
       if (issues.length < 100) break;
       page++;
@@ -204,40 +186,24 @@ async function getAllIssuesWithLabel(
     }
   }
 
-  return allIssues;
+  return [...items.values()];
 }
 
-async function getAllPRsWithLabel(
-  repo: string,
-  label: string,
-  token: string
-): Promise<any[]> {
-  let allPRs: any[] = [];
-  let page = 1;
-
-  while (page <= 10) {
+async function getLabeledPullRequests(repo: string, items: LabeledItem[], token: string): Promise<PullRequest[]> {
+  const numbers = new Set(items.filter(item => item.pull_request).map(item => item.number));
+  const prs: PullRequest[] = [];
+  for (const number of numbers) {
     try {
-      const response = await githubRequest(
-        `/repos/${repo}/pulls?labels=${encodeURIComponent(label)}&state=open&per_page=100&page=${page}`,
-        token,
-        { method: "GET" },
-        [200]
-      );
-
-      const prs = await response.json();
-      if (!Array.isArray(prs) || prs.length === 0) break;
-
-      allPRs = [...allPRs, ...prs];
-
-      if (prs.length < 100) break;
-      page++;
+      const response = await githubRequest(`/repos/${repo}/pulls/${number}`, token, { method: "GET" }, [200]);
+      const pr = await response.json() as PullRequest;
+      if (pr.state === "open" && pr.labels.some(label => label.name === "agent:failed" || label.name === "agent:waiting")) {
+        prs.push(pr);
+      }
     } catch (error) {
-      console.error(`Error fetching PRs for ${repo} page ${page}:`, error);
-      break;
+      console.error(`Failed to fetch PR ${repo}#${number}:`, error);
     }
   }
-
-  return allPRs;
+  return prs;
 }
 
 async function getCheckRuns(
@@ -358,7 +324,8 @@ function parseFixesReferences(
 
 async function collectFailureData(
   repos: string[],
-  appConfig: GitHubAppConfig
+  appConfig: GitHubAppConfig,
+  counts: S3ReadCounts
 ): Promise<FailureSnapshot> {
   const snapshot: FailureSnapshot = {
     snapshot_id: `snapshot_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`,
@@ -373,77 +340,40 @@ async function collectFailureData(
     try {
       const token = await getInstallationToken(owner, name, appConfig);
 
-      // Collect failed issues
-      const failedIssuesList = await getAllIssuesWithLabel(
-        repo,
-        "agent:failed",
-        token
-      );
+      // The label-filtered issues endpoint includes pull requests.
+      const failed = await getAllIssuesWithLabel(repo, "agent:failed", token);
+      const waiting = await getAllIssuesWithLabel(repo, "agent:waiting", token);
+      const failedIssuesList = failed.filter(item => !item.pull_request);
+      const waitingIssuesList = waiting.filter(item => !item.pull_request);
+      const allPRsList = await getLabeledPullRequests(repo, [...failed, ...waiting], token);
+      const candidates = new Map<number, CandidateStatus>();
+      for (const issue of failedIssuesList) candidates.set(issue.number, "failed");
+      for (const pr of allPRsList) {
+        candidates.set(pr.number, pr.labels.some(label => label.name === "agent:failed") ? "failed" : "waiting");
+      }
+      const latestTasks = await findLatestTasks(repo, candidates, counts);
       const failedIssues: FailedIssue[] = [];
-
       for (const issue of failedIssuesList) {
-        const lastTask = await findLastTaskForIssue(
-          repo,
-          issue.number,
-          "failed"
-        );
-        const errorInfo = lastTask
-          ? await getTaskErrorInfo(repo, lastTask.task_id)
-          : { error_excerpt: null, error_category: null };
-
         failedIssues.push({
           number: issue.number,
           title: issue.title,
-          labels: issue.labels.map((l: any) => l.name),
-          last_failure_task_id: lastTask?.task_id ?? null,
-          last_error_excerpt: errorInfo.error_excerpt,
-          error_category: errorInfo.error_category,
+          labels: issue.labels.map(label => label.name),
+          ...failureDetails(latestTasks.get(issue.number)),
           github_url: issue.html_url,
           created_at: issue.created_at,
           last_updated: issue.updated_at,
         });
       }
 
-      // Collect waiting issues
-      const waitingIssuesList = await getAllIssuesWithLabel(
-        repo,
-        "agent:waiting",
-        token
-      );
-
-      // Collect failed/waiting PRs
-      const failedPRsList = await getAllPRsWithLabel(
-        repo,
-        "agent:failed",
-        token
-      );
-      const waitingPRsList = await getAllPRsWithLabel(
-        repo,
-        "agent:waiting",
-        token
-      );
-      const allPRsList = [...failedPRsList, ...waitingPRsList];
-
       const failedPRs: FailedPullRequest[] = [];
 
       for (const pr of allPRsList) {
-        const lastTask = await findLastTaskForIssue(
-          repo,
-          pr.number,
-          pr.labels.some((l: any) => l.name === "agent:failed")
-            ? "failed"
-            : "waiting"
-        );
-        const errorInfo = lastTask
-          ? await getTaskErrorInfo(repo, lastTask.task_id)
-          : { error_excerpt: null, error_category: null };
-
         const checkRuns = await getCheckRuns(repo, pr.head.sha, token);
 
         failedPRs.push({
           number: pr.number,
           title: pr.title,
-          labels: pr.labels.map((l: any) => l.name),
+          labels: pr.labels.map(label => label.name),
           head_sha: pr.head.sha,
           mergeable: pr.mergeable,
           check_runs_summary: {
@@ -453,9 +383,7 @@ async function collectFailureData(
             passed: checkRuns.passed,
             failed_checks: checkRuns.failed,
           },
-          last_failure_task_id: lastTask?.task_id ?? null,
-          last_error_excerpt: errorInfo.error_excerpt,
-          error_category: errorInfo.error_category,
+          ...failureDetails(latestTasks.get(pr.number)),
           github_url: pr.html_url,
           created_at: pr.created_at,
           last_updated: pr.updated_at,
@@ -579,6 +507,7 @@ async function publishMetric(snapshotItemCount: number): Promise<void> {
 }
 
 export async function handler(): Promise<void> {
+  const counts: S3ReadCounts = { listAttempted: 0, listSucceeded: 0, getAttempted: 0, getSucceeded: 0 };
   console.log("Starting unblocker failure-graph collector...");
 
   try {
@@ -590,10 +519,10 @@ export async function handler(): Promise<void> {
 
     // Get monitored repos from environment
     const reposEnv = process.env.MONITORED_REPOS || "";
-    const repos = reposEnv
+    const repos = [...new Set(reposEnv
       .split(",")
       .map((r) => r.trim())
-      .filter((r) => r.length > 0);
+      .filter((r) => r.length > 0))];
 
     if (repos.length === 0) {
       console.warn("No monitored repos configured");
@@ -603,7 +532,7 @@ export async function handler(): Promise<void> {
     console.log(`Collecting data for ${repos.length} repos: ${repos.join(", ")}`);
 
     // Collect failure data
-    const snapshot = await collectFailureData(repos, appConfig);
+    const snapshot = await collectFailureData(repos, appConfig, counts);
 
     // Write snapshot to S3
     await writeSnapshot(snapshot);
@@ -621,5 +550,7 @@ export async function handler(): Promise<void> {
   } catch (error) {
     console.error("Collector failed:", error);
     throw error;
+  } finally {
+    console.log(JSON.stringify({ event: "collector_s3_reads", ...counts }));
   }
 }
