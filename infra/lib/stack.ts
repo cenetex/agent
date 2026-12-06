@@ -1055,6 +1055,7 @@ export class GitHubAgentStack extends cdk.Stack {
     // -------------------------------------------------------
     // Unblocker Failure-Graph Collector Lambda
     // -------------------------------------------------------
+    const collectorAliasesParam = "/github-agent/unblocker/repo-aliases";
     const collectorFunction = new NodejsFunction(this, "UnblockerCollector", {
       entry: path.join(__dirname, "unblocker/collector.ts"),
       handler: "handler",
@@ -1073,13 +1074,14 @@ export class GitHubAgentStack extends cdk.Stack {
         GITHUB_APP_ID_PARAM: PARAM_GITHUB_APP_ID,
         GITHUB_APP_PRIVATE_KEY_PARAM: PARAM_GITHUB_APP_PRIVATE_KEY,
         MONITORED_REPOS,
+        COLLECTOR_REPO_ALIASES_PARAM: collectorAliasesParam,
       },
     });
 
     collectorFunction.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ["ssm:GetParameter"],
-        resources: ssmParamArns,
+        resources: [...ssmParamArns, `arn:aws:ssm:${this.region}:${this.account}:parameter${collectorAliasesParam}`],
       })
     );
 

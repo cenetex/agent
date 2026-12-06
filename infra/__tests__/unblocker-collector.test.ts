@@ -22,14 +22,17 @@ const respond = (value: unknown) => new Response(JSON.stringify(value), { status
 
 describe("unblocker collector", () => {
   const originalRepos = process.env.MONITORED_REPOS;
+  const originalAliasesParam = process.env.COLLECTOR_REPO_ALIASES_PARAM;
+  const ssm = jest.fn();
   const s3 = jest.fn();
   const fetchMock = jest.fn();
   const log = jest.fn();
 
   beforeEach(() => {
     process.env.MONITORED_REPOS = "org/repo";
+    delete process.env.COLLECTOR_REPO_ALIASES_PARAM;
     jest.spyOn(S3Client.prototype, "send").mockImplementation(s3.mockReset());
-    jest.spyOn(SSMClient.prototype, "send").mockImplementation(jest.fn().mockResolvedValue({ Parameter: { Value: "test" } }));
+    jest.spyOn(SSMClient.prototype, "send").mockImplementation(ssm.mockReset().mockResolvedValue({ Parameter: { Value: "test" } }));
     jest.spyOn(CloudWatchClient.prototype, "send").mockImplementation(jest.fn().mockResolvedValue({}));
     jest.spyOn(global, "fetch").mockImplementation(fetchMock.mockReset());
     jest.spyOn(console, "log").mockImplementation(log.mockReset());
@@ -39,6 +42,8 @@ describe("unblocker collector", () => {
   afterEach(() => {
     if (originalRepos === undefined) delete process.env.MONITORED_REPOS;
     else process.env.MONITORED_REPOS = originalRepos;
+    if (originalAliasesParam === undefined) delete process.env.COLLECTOR_REPO_ALIASES_PARAM;
+    else process.env.COLLECTOR_REPO_ALIASES_PARAM = originalAliasesParam;
     jest.restoreAllMocks();
   });
 
@@ -56,6 +61,43 @@ describe("unblocker collector", () => {
     expect(lines).toHaveLength(1);
     return JSON.parse(lines[0]);
   }
+
+  it("scans a transferred repository once using its canonical name", async () => {
+    process.env.MONITORED_REPOS = "old/repo,NEW/NAME,org/other";
+    process.env.COLLECTOR_REPO_ALIASES_PARAM = "/test/repo-aliases";
+    ssm.mockImplementation(async command => ({ Parameter: { Value:
+      command.input.Name === "/test/repo-aliases" ? JSON.stringify({ "Old/Repo": "new/Name" }) : "test",
+    } }));
+    fetchMock.mockImplementation(async () => respond([]));
+    s3.mockResolvedValue({});
+    await handler();
+    expect(Object.keys(snapshot().repos)).toEqual(["new/Name", "org/other"]);
+    expect(fetchMock.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([
+      "/repos/new/Name/issues", "/repos/new/Name/issues", "/repos/org/other/issues", "/repos/org/other/issues",
+    ]);
+  });
+
+  it("uses the configured repos when no alias parameter has been created", async () => {
+    process.env.COLLECTOR_REPO_ALIASES_PARAM = "/test/repo-aliases";
+    ssm.mockImplementation(async command => {
+      if (command.input.Name === "/test/repo-aliases") {
+        throw Object.assign(new Error("missing"), { name: "ParameterNotFound" });
+      }
+      return { Parameter: { Value: "test" } };
+    });
+    fetchMock.mockImplementation(async () => respond([]));
+    s3.mockResolvedValue({});
+    await handler();
+    expect(Object.keys(snapshot().repos)).toEqual(["org/repo"]);
+  });
+
+  it("rejects an invalid mapping before overwriting a snapshot", async () => {
+    process.env.COLLECTOR_REPO_ALIASES_PARAM = "/test/repo-aliases";
+    ssm.mockResolvedValue({ Parameter: { Value: JSON.stringify({ "old/repo": "invalid" }) } });
+    await expect(handler()).rejects.toThrow("owner/name");
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(s3).not.toHaveBeenCalled();
+  });
 
   it("reads each metadata key once across pages and resolves the latest matching issue and PR tasks", async () => {
     process.env.MONITORED_REPOS = "org/repo, org/repo,org/empty";

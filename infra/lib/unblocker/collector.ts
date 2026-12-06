@@ -33,6 +33,36 @@ async function getParameter(name: string): Promise<string> {
   return resp.Parameter?.Value ?? "";
 }
 
+async function getMonitoredRepos(): Promise<string[]> {
+  const configured = (process.env.MONITORED_REPOS ?? "").split(",").map(repo => repo.trim()).filter(Boolean);
+  const aliases = new Map<string, string>();
+  const parameter = process.env.COLLECTOR_REPO_ALIASES_PARAM;
+  if (parameter) {
+    try {
+      const value: unknown = JSON.parse(await getParameter(parameter));
+      if (typeof value !== "object" || value === null || Array.isArray(value)) {
+        throw new Error("Expected a repository alias map");
+      }
+      const slug = /^[a-z0-9-]+\/(?!\.{1,2}$)[a-z0-9_.-]+$/i;
+      for (const [source, target] of Object.entries(value)) {
+        if (!slug.test(source) || typeof target !== "string" || !slug.test(target)) {
+          throw new Error("Expected repository aliases in owner/name format");
+        }
+        aliases.set(source.toLowerCase(), target);
+      }
+    } catch (error) {
+      if (!(error instanceof Error && error.name === "ParameterNotFound")) throw error;
+    }
+  }
+  const repos = new Map<string, string>();
+  for (const repo of configured) {
+    const target = aliases.get(repo.toLowerCase());
+    const name = target ?? repo;
+    if (target || !repos.has(name.toLowerCase())) repos.set(name.toLowerCase(), name);
+  }
+  return [...repos.values()];
+}
+
 async function githubRequest(
   path: string,
   token: string,
@@ -443,6 +473,7 @@ async function collectFailureData(
           total_waiting: waitingIssuesList.length,
         },
       };
+      console.log(`Collected ${failedIssues.length} failed issues, ${waitingIssuesList.length} waiting issues, and ${failedPRs.length} labeled PRs for ${repo}`);
     } catch (error) {
       console.error(`Failed to collect data for ${repo}:`, error);
       snapshot.repos[repo] = {
@@ -527,9 +558,7 @@ export async function handler(): Promise<void> {
 
     const appConfig: GitHubAppConfig = { appId, privateKey };
 
-    // Get monitored repos from environment
-    const reposEnv = process.env.MONITORED_REPOS || "";
-    const repos = [...new Set(reposEnv.split(",").map(repo => repo.trim()).filter(Boolean))];
+    const repos = await getMonitoredRepos();
 
     if (repos.length === 0) {
       console.warn("No monitored repos configured");
