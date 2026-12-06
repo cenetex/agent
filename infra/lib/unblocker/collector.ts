@@ -43,7 +43,7 @@ async function getMonitoredRepos(): Promise<string[]> {
       if (typeof value !== "object" || value === null || Array.isArray(value)) {
         throw new Error("Expected a repository alias map");
       }
-      const slug = /^[a-z0-9-]+\/[a-z0-9_.-]+$/i;
+      const slug = /^[a-z0-9-]+\/(?!\.{1,2}$)[a-z0-9_.-]+$/i;
       for (const [source, target] of Object.entries(value)) {
         if (!slug.test(source) || typeof target !== "string" || !slug.test(target)) {
           throw new Error("Expected repository aliases in owner/name format");
@@ -56,8 +56,9 @@ async function getMonitoredRepos(): Promise<string[]> {
   }
   const repos = new Map<string, string>();
   for (const repo of configured) {
-    const canonical = aliases.get(repo.toLowerCase()) ?? repo;
-    repos.set(canonical.toLowerCase(), canonical);
+    const target = aliases.get(repo.toLowerCase());
+    const name = target ?? repo;
+    if (target || !repos.has(name.toLowerCase())) repos.set(name.toLowerCase(), name);
   }
   return [...repos.values()];
 }
@@ -472,6 +473,7 @@ async function collectFailureData(
           total_waiting: waitingIssuesList.length,
         },
       };
+      console.log(`Collected ${failedIssues.length} failed issues, ${waitingIssuesList.length} waiting issues, and ${failedPRs.length} labeled PRs for ${repo}`);
     } catch (error) {
       console.error(`Failed to collect data for ${repo}:`, error);
       snapshot.repos[repo] = {
