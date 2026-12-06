@@ -69,7 +69,10 @@ interface S3ReadCounts {
 
 type CandidateStatus = "failed" | "waiting";
 
-async function getTaskMetadata(metadataKey: string, counts: S3ReadCounts): Promise<TaskMetadata | null> {
+async function getTaskMetadata(
+  metadataKey: string,
+  counts: S3ReadCounts
+): Promise<TaskMetadata | null> {
   try {
     counts.getAttempted++;
     const result = await s3.send(
@@ -113,7 +116,9 @@ async function findLatestTasks(
       for (const { Key } of page.Contents ?? []) {
         if (!Key?.endsWith("/metadata.json")) continue;
         const task = await getTaskMetadata(Key, counts);
-        if (!task || !candidates.has(task.issue_number) || candidates.get(task.issue_number) !== task.status) continue;
+        if (!task) continue;
+        const status = candidates.get(task.issue_number);
+        if (!status || task.status !== status) continue;
 
         const previous = latest.get(task.issue_number);
         if (!previous || new Date(task.created_at) > new Date(previous.created_at)) {
@@ -133,8 +138,9 @@ async function findLatestTasks(
 function failureDetails(task: TaskMetadata | undefined) {
   return {
     last_failure_task_id: task?.task_id ?? null,
-    last_error_excerpt: typeof task?.error_message === "string" && task.error_message
-      ? task.error_message.substring(0, 200) : null,
+    last_error_excerpt: typeof task?.error_message === "string"
+      ? task.error_message.substring(0, 200) || null
+      : null,
     error_category: task?.failure_category ?? null,
   };
 }
@@ -143,7 +149,7 @@ interface LabeledItem {
   number: number;
   title: string;
   labels: Array<{ name: string }>;
-  body: string;
+  body: string | null;
   html_url: string;
   created_at: string;
   updated_at: string;
@@ -164,7 +170,7 @@ async function getAllIssuesWithLabel(
   const items = new Map<number, LabeledItem>();
   let page = 1;
 
-  while (page <= 10) {
+  while (true) {
     try {
       const response = await githubRequest(
         `/repos/${repo}/issues?labels=${encodeURIComponent(label)}&state=open&per_page=100&page=${page}`,
@@ -189,7 +195,11 @@ async function getAllIssuesWithLabel(
   return [...items.values()];
 }
 
-async function getLabeledPullRequests(repo: string, items: LabeledItem[], token: string): Promise<PullRequest[]> {
+async function getLabeledPullRequests(
+  repo: string,
+  items: LabeledItem[],
+  token: string
+): Promise<PullRequest[]> {
   const numbers = new Set(items.filter(item => item.pull_request).map(item => item.number));
   const prs: PullRequest[] = [];
   for (const number of numbers) {
@@ -247,7 +257,7 @@ async function getCheckRuns(
 }
 
 function parseBlockerReferences(
-  body: string,
+  body: string | null,
   repoOwner: string,
   repoName: string
 ): Array<{ issue_number: number; repo_owner: string; repo_name: string }> {
@@ -285,7 +295,7 @@ function parseBlockerReferences(
 }
 
 function parseFixesReferences(
-  body: string,
+  body: string | null,
   repoOwner: string,
   repoName: string
 ): Array<{ issue_number: number; repo_owner: string; repo_name: string }> {
@@ -519,10 +529,7 @@ export async function handler(): Promise<void> {
 
     // Get monitored repos from environment
     const reposEnv = process.env.MONITORED_REPOS || "";
-    const repos = [...new Set(reposEnv
-      .split(",")
-      .map((r) => r.trim())
-      .filter((r) => r.length > 0))];
+    const repos = [...new Set(reposEnv.split(",").map(repo => repo.trim()).filter(Boolean))];
 
     if (repos.length === 0) {
       console.warn("No monitored repos configured");
