@@ -112,6 +112,37 @@ start_virtual_display() {
   Xvfb "${DISPLAY}" -screen 0 "${XVFB_SCREEN:-1280x1024x24}" >/tmp/xvfb.log 2>&1 &
 }
 
+capture_codex_usage() {
+  local attempt="$1" record
+  # Only Codex stdout enters the parser. Tool text is nested in JSON events.
+  record=$(jq -Rnc --argjson started "$(date +%s)" '
+    def diagnostic($text): (($text // "") + "\n" | stderr) as $_ | .;
+    def counter: type == "number" and . >= 0 and floor == .;
+    reduce inputs as $line ({version:1, start:$started};
+      ($line | fromjson? // {}) as $event |
+      if ($event | type) != "object" then .
+      elif $event.type == "turn.completed" then
+        $event.usage as $u |
+        if ([$u.input_tokens, $u.cached_input_tokens, $u.output_tokens] | all(counter))
+           and $u.cached_input_tokens <= $u.input_tokens and ($u.input_tokens + $u.output_tokens > 0)
+        then . + {input:$u.input_tokens, cached:$u.cached_input_tokens, output:$u.output_tokens}
+        else . end
+      elif $event.type == "turn.failed" then diagnostic($event.error.message)
+      elif $event.type == "error" then diagnostic($event.message)
+      elif $event.type == "item.completed" and $event.item.type == "command_execution" then
+        if $event.item.exit_code == 0 then diagnostic("[codex] Command completed")
+        else diagnostic($event.item.aggregated_output) end
+      else . end
+    ) | .end = (now | floor)
+  ') || { echo "[usage] Could not read Codex counters" >&2; return 0; }
+
+  if ! printf '%s\n' "$record" | timeout 15 aws s3 cp - \
+    "s3://${ARTIFACTS_BUCKET}/${ARTIFACT_PREFIX}/usage-${attempt}.json" \
+    --only-show-errors --content-type application/json; then
+    echo "[usage] Could not store Codex counters" >&2
+  fi
+}
+
 # Upload artifacts to S3
 upload_artifact() {
   local source="$1"
