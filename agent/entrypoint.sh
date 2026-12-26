@@ -1768,7 +1768,7 @@ while [ -z "${RUN_STATUS}" ] && [ "${ATTEMPT}" -lt "${MAX_ATTEMPTS}" ]; do
   EXECUTOR_EXIT_CODE=0
 
   if [ "${AGENT_EXECUTOR}" = "codex" ]; then
-    env -i \
+    { env -i \
       PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
       HOME="/home/agent" \
       USER="agent" \
@@ -1779,10 +1779,10 @@ while [ -z "${RUN_STATUS}" ] && [ "${ATTEMPT}" -lt "${MAX_ATTEMPTS}" ]; do
       CODEX_HOME="${CODEX_HOME}" \
       CODEX_DISABLE_NONESSENTIAL_TRAFFIC="1" \
       OPENROUTER_API_KEY="${OPENROUTER_API_KEY}" \
-      timeout ${TIMEOUT_SECONDS} "${CODEX_TASK_BIN}" --enable use_legacy_landlock exec --ephemeral --skip-git-repo-check \
+      timeout ${TIMEOUT_SECONDS} "${CODEX_TASK_BIN}" --enable use_legacy_landlock exec --ephemeral --skip-git-repo-check --json \
       --sandbox workspace-write \
       --model "${MODEL}" \
-      "${MISSION}" 2>&1 | tee "${AGENT_LOG}" || EXECUTOR_EXIT_CODE=$?
+      "${MISSION}" | capture_codex_usage "task-${ATTEMPT}"; } 2>&1 | tee "${AGENT_LOG}" || EXECUTOR_EXIT_CODE=$?
   else
     MISSION_FILE=$(mktemp /tmp/agent-mission.XXXXXX.md)
     printf "%s" "${MISSION}" > "${MISSION_FILE}"
