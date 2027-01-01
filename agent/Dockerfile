@@ -49,6 +49,8 @@ WORKDIR /work
 
 # Copy shared libraries
 COPY lib/common.sh /lib/common.sh
+COPY lib/checks.mjs /lib/checks.mjs
+COPY lib/feedback.sh /lib/feedback.sh
 COPY lib/orchestrate-lint.sh /lib/orchestrate-lint.sh
 COPY lib/lint-loop.sh /lib/lint-loop.sh
 RUN chmod +x /lib/common.sh /lib/orchestrate-lint.sh /lib/lint-loop.sh

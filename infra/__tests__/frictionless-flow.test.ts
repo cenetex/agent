@@ -50,7 +50,9 @@ describe('automated review flow', () => {
 
   it('builds the review image on every deploy', () => {
     expect(deploy).toContain('-f Dockerfile.review');
-    expect(deploy).toContain('${{ env.ECR_REVIEW_REPO }}:latest');
+    expect(deploy).not.toContain(':latest');
+    expect(deploy).toContain('--parameters ReviewDigest=');
+    expect(deploy.indexOf('docker push')).toBeLessThan(deploy.indexOf('--parameters WorkerDigest='));
   });
 
   it('reviews human-authored PRs, not only bot PRs', () => {

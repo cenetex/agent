@@ -126,31 +126,31 @@ function minutesSince(iso: string): number {
  * Classifies the previous canary issue. Returns null while the canary is
  * still legitimately in flight (do not dispatch a duplicate).
  */
-function classifyCanary(issue: any): { outcome: "pass" | "fail"; detail: string } | null {
+export function classifyCanary(issue: any): { dispatched: boolean; completed: boolean; detail: string } | null {
   const labels = labelNames(issue);
   const has = (name: string) => labels.includes(name);
 
   if (has("agent:succeeded")) {
-    return { outcome: "pass", detail: "canary completed successfully" };
+    return { dispatched: true, completed: true, detail: "canary completed successfully" };
   }
   if (has("agent:failed")) {
-    return { outcome: "fail", detail: "canary task reported agent:failed" };
+    return { dispatched: true, completed: false, detail: "canary task reported agent:failed" };
   }
   if (issue.state === "closed" && !has("agent:succeeded")) {
-    return { outcome: "fail", detail: "canary issue closed without agent:succeeded" };
+    return { dispatched: has("agent:running") || has("agent:waiting"), completed: false, detail: "canary issue closed without agent:succeeded" };
   }
   if (has("agent:waiting")) {
     // The chain itself worked (model called, tools ran, GitHub reachable);
     // a trivial canary should never need to ask a question, so note it.
-    return { outcome: "pass", detail: "canary ended agent:waiting — chain works but the task was not completed" };
+    return { dispatched: true, completed: false, detail: "canary ended agent:waiting — chain works but the task was not completed" };
   }
 
   const age = minutesSince(issue.created_at);
   if (has("agent:running") && age > STALE_AFTER_MINUTES) {
-    return { outcome: "fail", detail: `canary stuck in agent:running for ${Math.round(age)} minutes` };
+    return { dispatched: true, completed: false, detail: `canary stuck in agent:running for ${Math.round(age)} minutes` };
   }
   if (has("agent") && !has("agent:running") && age > STALE_AFTER_MINUTES) {
-    return { outcome: "fail", detail: `canary never dispatched (still labeled agent after ${Math.round(age)} minutes) — webhook or launch path is broken` };
+    return { dispatched: false, completed: false, detail: `canary never dispatched (still labeled agent after ${Math.round(age)} minutes) — webhook or launch path is broken` };
   }
 
   // Still in flight — check back on the next run
@@ -175,7 +175,7 @@ async function findOpenAlertIssue(token: string): Promise<number | null> {
 
 async function createAlertIssue(token: string, detail: string, canaryIssue: number): Promise<void> {
   const today = new Date().toISOString().slice(0, 10);
-  const body = `The daily canary failed on ${today}, which means the agent dispatch chain is broken end-to-end. Static checks pass in isolation; only a real dispatch exercises the full path (webhook → Fargate → auth → model → tool execution → PR).
+  const body = `The daily canary did not complete on ${today}. Check the reported stage below. Static checks pass in isolation; only a real dispatch exercises the full path (webhook → Fargate → auth → model → tool execution → PR).
 
 **Failed canary:** #${canaryIssue}
 **Observed:** ${detail}
@@ -263,8 +263,8 @@ export async function handler(): Promise<{ dispatched: number | null; alert: boo
     const issue = await getIssue(state.issue_number, token);
     const verdict = classifyCanary(issue);
     if (verdict) {
-      console.log(`Previous canary #${state.issue_number}: ${verdict.outcome} (${verdict.detail})`);
-      if (verdict.outcome === "fail") {
+      console.log(JSON.stringify({ canary: state.issue_number, ...verdict }));
+      if (!verdict.completed) {
         alert = true;
         await createAlertIssue(token, verdict.detail, state.issue_number);
       }

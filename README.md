@@ -77,15 +77,42 @@ See [docs/architecture.md](./docs/architecture.md) for the component map and
 
 ## Deployment
 
-The `CI` workflow validates pull requests and pushes to `main`. The `Deploy`
-workflow runs on every push to `main` and can also be started manually. It
-validates the project, deploys the CDK stack, and publishes the latest agent
-image.
+`CI` validates pull requests. On a push to `main`, `Deploy` validates and publishes
+both images under unique build tags. It passes the immutable ECR digests as
+`WorkerDigest` and `ReviewDigest` to CloudFormation. The first deployment creates
+the registries first. Never run a registries-only update on an existing stack.
+
+Two isolated Fargate tasks check the worker sandbox and review tools with empty
+task roles. Both must exit successfully on the expected digests before any
+production revision changes. A failed update rolls back through CloudFormation.
+The workflow compares the restored worker, review and diagnostic definitions with
+the pre-deploy snapshot. The previous revisions and tagged ECR images are retained.
+Operators should retire obsolete tags only after checking the retained revisions.
+The deployment role needs CloudFormation stack and resource listing and ECR
+repository and image read access, in addition to its existing push and deploy grants.
+
+The daily canary logs `dispatched` and `completed` separately. A waiting canary
+shows that dispatch worked and alerts on the incomplete task.
 
 The CDK stack runs agent tasks in public subnets (`usePublicSubnets` in
 `infra/cdk.json`). This avoids a NAT gateway and four interface endpoints,
 which cost about $93 a month even when no task runs. Tasks still have no
 inbound access. To use private subnets, pass `-c usePublicSubnets=false`.
+
+## Feedback and merge decisions
+
+The broker records the original task for each published PR. The close webhook
+uses that repository-scoped pointer and the immutable payload, including when
+the worker has not yet exited. It stores one example per PR in a rolling index
+and records the exact S3 key. New issue tasks read at most three examples per
+outcome. The private task artifact `feedback-usage.json` contains numeric selected
+and loaded counts. Daily canaries stay out of the example pool.
+
+Issue and PR tasks evaluate the same paginated check runs and commit statuses.
+Required checks must succeed. Only the explicitly advisory Swarm lockfile check
+can fail without blocking, unless branch protection makes it mandatory. An
+unreadable check policy or changed head blocks automatic merging. The merge
+request also includes the checked SHA.
 
 ## Per-repository configuration
 

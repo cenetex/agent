@@ -280,6 +280,7 @@ export interface FeedbackExampleIndex {
   /** List of recorded examples with basic metadata */
   examples: Array<{
     example_id: string;
+    object_key?: string;
     outcome: "merged" | "closed";
     created_at: string;
     outcome_at: string;
@@ -388,9 +389,10 @@ export function generateExampleId(): string {
 export function createFeedbackExamplePath(
   repoSlug: string,
   outcome: "merged" | "closed",
-  exampleId: string
+  exampleId: string,
+  recordedAt = new Date().toISOString()
 ): string {
-  const date = new Date().toISOString().split("T")[0]; // YYYY-MM-DD
+  const date = recordedAt.split("T")[0]; // YYYY-MM-DD
   return `feedback-examples/${repoSlug}/${outcome}/${date}/${exampleId}.json`;
 }
 

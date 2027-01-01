@@ -35,7 +35,7 @@ describe('harness verify stage — publish-then-clean queue paths (issue #640)',
         'PUSHED_HEAD_SHA="$(get_pr_head_sha "${PR_NUM}" "${REPO}")"'
       );
       expect(entrypoint).toContain(
-        'CI_CONCLUSION="$(get_pr_ci_conclusion "${PR_NUM}" "${REPO}")"'
+        'CI_CONCLUSION="$(get_pr_ci_conclusion "${PR_NUM}" "${REPO}" "${PUSHED_HEAD_SHA}")"'
       );
     });
 
