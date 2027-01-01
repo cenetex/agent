@@ -9,11 +9,12 @@ import {
   emitToolCallEvidence,
   checkDispatchTool,
   executeToolCall,
+  authorizeToolCall,
   getToolDefinition,
   ToolEnforcementError,
   type CapabilityPacket,
 } from '../lib/tool-enforcement';
-import { resolveRoleContract } from '../lib/role-contracts';
+import { resolveRoleContract, ROLE_NAMES } from '../lib/role-contracts';
 
 const TS = '2026-09-06T22:00:00.000Z';
 
@@ -117,7 +118,8 @@ describe('tool-enforcement — dispatch boundary', () => {
     expect(allowed.evidence.permission).toBeTruthy();
     expect(allowed.evidence.timestamp).toBe(TS);
     expect(allowed.evidence.result_state).toBe('allowed');
-    expect(allowed.evidence.artifact).not.toBeNull();
+    expect(allowed.evidence.phase).toBe('dispatch');
+    expect(allowed.evidence.artifact).toBeNull();
 
     const denied = checkDispatchTool(resolved, 'task_1', 'github-merge', TS);
     expect(denied.evidence.task_id).toBe('task_1');
@@ -141,10 +143,12 @@ describe('tool-enforcement — execution boundary', () => {
     const packet = devPacket();
     const result = executeToolCall(packet, 'git', { command: 'status' }, TS);
     expect(result.result_state).toBe('allowed');
-    expect(result.permission).toContain('repo:read');
-    expect(result.artifact).not.toBeNull();
+    expect(result.permission).toBe('repo:write');
+    expect(result.artifact).toBeNull();
+    expect(result.reason).toContain('no execution performed');
     expect(result.evidence.result_state).toBe('allowed');
-    expect(result.evidence.artifact).not.toBeNull();
+    expect(result.evidence.phase).toBe('authorization');
+    expect(result.evidence.artifact).toBeNull();
   });
 
   it('rejects a tool call when permission is absent from the capability packet', () => {
@@ -171,7 +175,8 @@ describe('tool-enforcement — execution boundary', () => {
     expect(result.evidence.permission).toBeTruthy();
     expect(result.evidence.timestamp).toBe(TS);
     expect(result.evidence.result_state).toBe('allowed');
-    expect(result.evidence.artifact).toContain('task_ev_1');
+    expect(result.evidence.phase).toBe('authorization');
+    expect(result.evidence.artifact).toBeNull();
   });
 
   it('emits evidence with all required fields on denied calls', () => {
@@ -188,7 +193,7 @@ describe('tool-enforcement — execution boundary', () => {
 describe('tool-enforcement — read-only roles', () => {
   it('reviewer (read-only) can use github-api', () => {
     const packet = reviewerPacket();
-    const result = executeToolCall(packet, 'github-api', { method: 'GET', path: '/repos' }, TS);
+    const result = executeToolCall(packet, 'github-api', { method: 'GET', path: '/repos/owner/repo' }, TS);
     expect(result.result_state).toBe('allowed');
   });
 
@@ -266,16 +271,16 @@ describe('tool-enforcement — mutation escalation', () => {
 
   it('commander (external-write) can use github-api', () => {
     const packet = buildCapabilityPacket('task_cmd', resolveRoleContract('commander'));
-    const result = executeToolCall(packet, 'github-api', { method: 'POST', path: '/issues' }, TS);
+    const result = executeToolCall(packet, 'github-api', { method: 'POST', path: '/repos/owner/repo/issues', body: { title: 'Test issue' } }, TS);
     expect(result.result_state).toBe('allowed');
   });
 
   it('developer retains only branch-write scope, cannot use github-push directly', () => {
     const packet = devPacket();
     const result = executeToolCall(packet, 'github-push', { branch: 'main' }, TS);
-    // github-push requires repo:write, which developer has — but it's not in the
-    // developer's tool list, so it gets caught at dispatch. At execution boundary,
-    // the permission check may pass. The dispatch check enforces tool-in-contract.
+    // Packet membership is checked at authorization, not just dispatch.
+    expect(result.result_state).toBe('denied');
+    expect(result.reason).toContain('not in the capability packet');
     const resolved = resolveRoleContract('developer');
     const dispatchResult = checkDispatchTool(resolved, 'task_1', 'github-push', TS);
     expect(dispatchResult.allowed).toBe(false);
@@ -328,22 +333,26 @@ describe('tool-enforcement — malformed inputs', () => {
 
   it('rejects wrong type for a declared field (string where array expected)', () => {
     const packet = devPacket();
-    const result = executeToolCall(packet, 'git', { args: 'not-an-array' }, TS);
+    const result = executeToolCall(packet, 'git', { command: 'status', args: 'not-an-array' }, TS);
     expect(result.result_state).toBe('denied');
     expect(result.reason).toContain('must be an array');
   });
 
   it('rejects wrong type for a declared field (string where number expected)', () => {
     const packet = devPacket();
+    // Validate input independently using a packet authorized for this tool.
+    packet.tools.push('github-merge');
     const result = executeToolCall(packet, 'github-merge', { pr_number: 'not-a-number' }, TS);
     expect(result.result_state).toBe('denied');
     expect(result.reason).toContain('must be a number');
   });
 
-  it('allows an empty object as valid input', () => {
+  it('rejects an empty object with missing required fields', () => {
     const packet = devPacket();
     const result = executeToolCall(packet, 'git', {}, TS);
-    expect(result.result_state).toBe('allowed');
+    expect(result.result_state).toBe('denied');
+    expect(result.reason).toContain('command');
+    expect(result.reason).toContain('required');
   });
 
   it('allows input with correct types', () => {
@@ -360,7 +369,7 @@ describe('tool-enforcement — evidence emission', () => {
       'git',
       'repo:read,repo:write',
       'allowed',
-      'artifact:task_e1/git',
+      'authorization',
       TS
     );
     expect(evidence.task_id).toBe('task_e1');
@@ -368,7 +377,8 @@ describe('tool-enforcement — evidence emission', () => {
     expect(evidence.permission).toBe('repo:read,repo:write');
     expect(evidence.timestamp).toBe(TS);
     expect(evidence.result_state).toBe('allowed');
-    expect(evidence.artifact).toBe('artifact:task_e1/git');
+    expect(evidence.phase).toBe('authorization');
+    expect(evidence.artifact).toBeNull();
   });
 
   it('emitToolCallEvidence records denied calls with null artifact', () => {
@@ -377,7 +387,7 @@ describe('tool-enforcement — evidence emission', () => {
       'github-merge',
       'none',
       'denied',
-      null,
+      'authorization',
       TS
     );
     expect(evidence.result_state).toBe('denied');
@@ -463,6 +473,28 @@ describe('tool-enforcement — assert helpers throw', () => {
 });
 
 describe('tool-enforcement — integration with role contracts', () => {
+  it('preserves dispatch of every currently contracted tool for all built-in roles', () => {
+    // webhook-handler's dispatch path does this exact loop before task dispatch.
+    for (const role of ROLE_NAMES) {
+      const resolved = resolveRoleContract(role);
+      for (const tool of resolved.tools) {
+        expect(checkDispatchTool(resolved, 'task_1', tool, TS).allowed).toBe(true);
+      }
+    }
+  });
+
+  it('explicitly authorizes prior filesystem read/write behavior for all write-capable roles', () => {
+    for (const role of ['developer', 'archivist', 'trainer']) {
+      const packet = buildCapabilityPacket('task_1', resolveRoleContract(role));
+      expect(authorizeToolCall(packet, 'filesystem', { path: 'data.txt' }, TS).permission).toBe('fs:read');
+      expect(authorizeToolCall(packet, 'filesystem', { path: 'data.txt', content: 'example' }, TS).permission).toBe('fs:write');
+      // A previously issued packet can be missing fs:read. It must be reissued
+      // by the trusted dispatcher; don't silently broaden it at authorization.
+      packet.permissions = packet.permissions.filter(permission => permission !== 'fs:read');
+      expect(authorizeToolCall(packet, 'filesystem', { path: 'data.txt' }, TS).result_state).toBe('denied');
+      expect(authorizeToolCall(packet, 'filesystem', { path: 'data.txt', content: 'example' }, TS).result_state).toBe('allowed');
+    }
+  });
   it('all tools in all role contracts are present in the tool catalog', () => {
     const { ROLE_NAMES, ROLE_CONTRACTS } = require('../lib/role-contracts');
     for (const role of ROLE_NAMES) {
@@ -493,5 +525,134 @@ describe('tool-enforcement — integration with role contracts', () => {
     expect(checkDispatchTool(resolved, 'task_1', 'github-label', TS).allowed).toBe(false);
     expect(checkDispatchTool(resolved, 'task_1', 'credit-charge', TS).allowed).toBe(false);
     expect(checkDispatchTool(resolved, 'task_1', 'github-deploy', TS).allowed).toBe(false);
+  });
+});
+
+describe('tool-enforcement — operation-specific authorization', () => {
+  const path = '/repos/owner/repo/issues';
+  const issue = { method: 'POST', path, body: { title: 'Example' } };
+
+  it('rejects any generic GitHub write for a read-only reviewer even though the role grants issues:write', () => {
+    const packet = reviewerPacket();
+    expect(packet.permissions).toContain('issues:write');
+    const result = authorizeToolCall(packet, 'github-api', issue, TS);
+    expect(result.result_state).toBe('denied');
+    expect(result.reason).toContain('read-only');
+    expect(result.artifact).toBeNull();
+  });
+
+  it('a packet with repository read permission cannot POST, PATCH, PUT or DELETE', () => {
+    const packet = devPacket();
+    packet.permissions = ['repo:read'];
+    for (const method of ['POST', 'PATCH', 'PUT', 'DELETE']) {
+      expect(authorizeToolCall(packet, 'github-api', { ...issue, method }, TS).result_state).toBe('denied');
+    }
+    expect(authorizeToolCall(packet, 'github-api', { method: 'GET', path }, TS).result_state).toBe('allowed');
+  });
+
+  it('separates issue-only reads from broader repository reads and denies unknown read routes', () => {
+    const packet = devPacket();
+    packet.permissions = ['issues:read'];
+    expect(authorizeToolCall(packet, 'github-api', { method: 'GET', path }, TS).permission).toBe('issues:read');
+    expect(authorizeToolCall(packet, 'github-api', { method: 'GET', path: '/repos/owner/repo/contents/README.md' }, TS).result_state).toBe('denied');
+    packet.permissions = ['repo:read'];
+    expect(authorizeToolCall(packet, 'github-api', { method: 'GET', path: '/repos/owner/repo/contents/README.md?ref=main' }, TS).permission).toBe('repo:read');
+    for (const readPath of ['/user', '/orgs/owner', '/repos/owner/repo/actions/secrets', '/repos/owner/repo/issues/../git/refs', '/repos/owner/repo/contents/%2e%2e', '/repos/owner/repo/anything-new']) {
+      expect(authorizeToolCall(packet, 'github-api', { method: 'GET', path: readPath }, TS).result_state).toBe('denied');
+    }
+  });
+
+  it('authorizes only declared issue/comment writes with exact permission', () => {
+    const packet = devPacket();
+    expect(authorizeToolCall(packet, 'github-api', issue, TS).permission).toBe('issues:write');
+    expect(authorizeToolCall(packet, 'github-api', { method: 'POST', path: path + '/1/comments', body: { body: 'Example' } }, TS).permission).toBe('issues:write');
+    expect(authorizeToolCall(packet, 'github-api', { method: 'PATCH', path: path + '/comments/1', body: { body: 'Example' } }, TS).permission).toBe('issues:write');
+    for (const input of [
+      { method: 'POST', path: '/graphql', body: { query: 'mutation' } },
+      { method: 'PUT', path: '/repos/owner/repo/pulls/1/merge' },
+      { method: 'PATCH', path: '/repos/owner/repo/git/refs/heads/main' },
+      { method: 'POST', path: path + '/1/labels', body: { labels: ['admin'] } },
+      { method: 'POST', path, body: { title: 'Example', labels: ['admin'] } },
+      { method: 'PATCH', path: path + '/1', body: { title: 'Example' } },
+      { method: 'POST', path: path + '%2f..%2f..%2fgraphql', body: { title: 'Example' } },
+      { method: 'POST', path: path + '?x=1', body: { title: 'Example' } },
+      { method: 'POST', path, body: { title: '' } },
+      { method: 'PUT', path },
+      { method: 'get', path },
+      { method: 'GET', path, body: { method: 'POST' } },
+      { method: 'GET', path: '//attacker.invalid' },
+      { method: 'GET', path, headers: { 'X-HTTP-Method-Override': 'DELETE' } },
+      { path },
+    ]) {
+      expect(authorizeToolCall(packet, 'github-api', input, TS).result_state).toBe('denied');
+    }
+  });
+
+  it('read-only role cannot use filesystem writes, including empty content', () => {
+    const packet = reviewerPacket();
+    for (const content of ['', 'x']) {
+      const result = authorizeToolCall(packet, 'filesystem', { path: 'test.txt', content }, TS);
+      expect(result.result_state).toBe('denied');
+      expect(result.reason).toContain('read-only');
+    }
+    expect(authorizeToolCall(packet, 'filesystem', { path: 'test.txt' }, TS).permission).toBe('fs:read');
+    expect(authorizeToolCall(packet, 'filesystem', { path: 'test.txt', delete: true }, TS).result_state).toBe('denied');
+  });
+
+  it('developer file reads stay permitted, but write permission is operation-specific', () => {
+    const packet = devPacket();
+    expect(authorizeToolCall(packet, 'filesystem', { path: 'test.txt' }, TS).permission).toBe('fs:read');
+    expect(authorizeToolCall(packet, 'filesystem', { path: 'test.txt', content: '' }, TS).permission).toBe('fs:write');
+    packet.permissions = ['fs:read'];
+    expect(authorizeToolCall(packet, 'filesystem', { path: 'test.txt', content: '' }, TS).result_state).toBe('denied');
+  });
+
+  it('cannot substitute an unlisted tool even when its exact permission is granted', () => {
+    const packet = devPacket();
+    expect(authorizeToolCall(packet, 'github-merge', { pr_number: 42 }, TS).result_state).toBe('denied');
+    expect(authorizeToolCall(packet, 'github-label', { labels: ['admin'] }, TS).result_state).toBe('denied');
+    expect(authorizeToolCall(packet, 'github.read_issue', { repo: 'owner/repo', issue_number: 1 }, TS).result_state).toBe('denied');
+  });
+
+  it('raw git is conservative and only known local commands are authorized', () => {
+    const packet = devPacket();
+    for (const command of ['push', 'fetch', 'pull', 'clone', 'arbitrary-alias', '--version']) {
+      expect(authorizeToolCall(packet, 'git', { command }, TS).result_state).toBe('denied');
+    }
+    expect(authorizeToolCall(packet, 'git', { command: 'commit' }, TS).permission).toBe('repo:write');
+    packet.permissions = ['repo:read'];
+    expect(authorizeToolCall(packet, 'git', { command: 'commit' }, TS).result_state).toBe('denied');
+  });
+
+  it('unknown mutation policy fails closed even with a granted permission', () => {
+    const packet = devPacket();
+    packet.mutation_policy = 'unknown' as CapabilityPacket['mutation_policy'];
+    expect(authorizeToolCall(packet, 'filesystem', { path: 'data.txt', content: '' }, TS).result_state).toBe('denied');
+  });
+
+  it('malformed and prototype-inherited inputs fail closed', () => {
+    const packet = devPacket();
+    for (const input of [
+      {},
+      { path: 'test.txt', content: undefined },
+      { path: null },
+      Object.create({ path: 'test.txt', content: 'hidden' }),
+      { get path() { return 'test.txt'; } },
+    ]) {
+      expect(authorizeToolCall(packet, 'filesystem', input, TS).result_state).toBe('denied');
+    }
+    for (const toolName of ['constructor', 'toString', '__proto__']) {
+      expect(authorizeToolCall(packet, toolName, {}, TS).result_state).toBe('denied');
+    }
+    expect(authorizeToolCall(packet, 'git', { command: 'status', args: [1] }, TS).result_state).toBe('denied');
+  });
+
+  it('authorization evidence is not an execution result even via the legacy name', () => {
+    const result = executeToolCall(devPacket(), 'filesystem', { path: 'test.txt', content: 'not actually written' }, TS);
+    expect(result.result_state).toBe('allowed');
+    expect(result.evidence.phase).toBe('authorization');
+    expect(result.artifact).toBeNull();
+    expect(result.evidence.artifact).toBeNull();
+    expect(result.reason).not.toContain('executed successfully');
   });
 });
