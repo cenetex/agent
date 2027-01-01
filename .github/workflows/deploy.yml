@@ -11,8 +11,6 @@ concurrency:
 
 env:
   AWS_REGION: us-east-1
-  ECR_REPO: github-agent
-  ECR_REVIEW_REPO: github-agent-review
 
 permissions:
   id-token: write
@@ -36,57 +34,8 @@ jobs:
         id: ecr-login
         uses: aws-actions/amazon-ecr-login@v2
 
-      - name: Capture previous task definitions and ensure registries exist
-        working-directory: infra
-        run: |
-          if ! aws cloudformation describe-stacks --stack-name GitHubAgentStack \
-              --query 'Stacks[0].StackStatus' --output text > "$RUNNER_TEMP/status" 2> "$RUNNER_TEMP/error"; then
-            # Never synthesize a registries-only update for a live stack.
-            grep -q 'Stack with id GitHubAgentStack does not exist' "$RUNNER_TEMP/error" || exit 1
-            npx cdk deploy --require-approval never -c registriesOnly=true
-          fi
-          ../scripts/task-revisions.sh > "$RUNNER_TEMP/previous.json"
-          aws ecr describe-repositories --repository-names "$ECR_REPO" "$ECR_REVIEW_REPO" >/dev/null
-
-      - name: Build and publish both candidate images
-        id: images
-        working-directory: agent
+      - name: Publish the image pair, verify Fargate probes and promote with rollback
         env:
           REGISTRY: ${{ steps.ecr-login.outputs.registry }}
-        run: |
-          set -euo pipefail
-          tag="$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          worker="$REGISTRY/$ECR_REPO:$tag"
-          review="$REGISTRY/$ECR_REVIEW_REPO:$tag"
-          docker build --platform linux/amd64 --provenance=false -t "$worker" .
-          docker build --platform linux/amd64 --provenance=false -t "$review" -f Dockerfile.review .
-          docker run --rm --entrypoint /bin/bash "$worker" -ec \
-            'source /lib/common.sh; configure_codex_openrouter task; check_codex_task_sandbox'
-          docker run --rm --entrypoint /bin/bash "$review" -ec \
-            'bash -n /review-entrypoint.sh; codex --version; jq -e . /lib/review-findings.schema.json >/dev/null'
-          publish() {
-            docker push "$1"
-            digest=$(aws ecr describe-images --repository-name "$2" --image-ids imageTag="$tag" \
-              --query 'imageDetails[0].imageDigest' --output text)
-            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
-            echo "$3=${digest#sha256:}" >> "$GITHUB_OUTPUT"
-          }
-          publish "$worker" "$ECR_REPO" worker
-          publish "$review" "$ECR_REVIEW_REPO" review
-
-      - name: Verify both Fargate probes and update the stack together
-        id: promote
-        working-directory: infra
-        env:
-          WORKER: ${{ steps.images.outputs.worker }}
-          REVIEW: ${{ steps.images.outputs.review }}
-        run: |
-          npx cdk deploy --require-approval never --rollback \
-            --parameters WorkerDigest="$WORKER" --parameters ReviewDigest="$REVIEW" \
-            --outputs-file ../cdk-outputs.json
-
-      - name: Verify CloudFormation restored both prior revisions
-        if: failure() && steps.promote.outcome == 'failure'
-        run: |
-          scripts/task-revisions.sh > "$RUNNER_TEMP/restored.json"
-          diff -u "$RUNNER_TEMP/previous.json" "$RUNNER_TEMP/restored.json"
+          BUILD_TAG: ${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+        run: scripts/release-pair.sh

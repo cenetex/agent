@@ -57,7 +57,10 @@ export async function saveFeedback(
     if (previous && (previous.outcome === "merged" ||
         (previous.outcome === outcome && previous.outcome_at >= outcome_at))) return false;
     const examples = entries.filter(e => e.example_id !== example_id);
-    examples.push({ example_id, object_key, outcome, created_at, outcome_at });
+    examples.push({
+      example_id, object_key, outcome, created_at, outcome_at, pr_number: pr,
+      issue_number: task_mode === "issue" ? task.issue_metadata.number : undefined,
+    });
     examples.sort((a, b) => a.outcome_at.localeCompare(b.outcome_at));
     const index: FeedbackExampleIndex = {
       repo_slug, task_type: task_mode, examples: examples.slice(-100),

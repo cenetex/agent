@@ -339,6 +339,8 @@ on_exit() {
 
   set +e
 
+  record_feedback_result || echo "WARN: could not record feedback result" >&2
+
   # CI is still running — keep agent:running so the stale reaper does not
   # reap this issue, and record the pushed head + CI conclusion in metadata.
   if [ "${RUN_STATUS}" = "running_ci_pending" ] && [ "${exit_code}" -eq 0 ]; then

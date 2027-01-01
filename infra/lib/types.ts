@@ -281,6 +281,8 @@ export interface FeedbackExampleIndex {
   examples: Array<{
     example_id: string;
     object_key?: string;
+    pr_number?: number;
+    issue_number?: number;
     outcome: "merged" | "closed";
     created_at: string;
     outcome_at: string;

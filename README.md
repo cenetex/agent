@@ -108,6 +108,16 @@ and records the exact S3 key. New issue tasks read at most three examples per
 outcome. The private task artifact `feedback-usage.json` contains numeric selected
 and loaded counts. Daily canaries stay out of the example pool.
 
+For one repository, sync the private artifacts under `tasks/OWNER/REPO/` with
+only `*/feedback-usage.json`, `*/feedback-result.json` and `*/usage-task-*.json`
+included. Fetch `feedback-examples/OWNER/REPO/issue/index.json` separately.
+Run `node scripts/feedback-metrics.mjs TASK_DIRECTORY index.json` offline.
+The report groups by initial model and whether the first issue run loaded
+examples. It counts known first-attempt CI results and sums input plus output
+across observed attempts and PR redispatches per metered merge. Pending and
+missing measurements stay unknown. The report covers the retained task window
+and rolling 100-entry index. Cohort differences are descriptive.
+
 Issue and PR tasks evaluate the same paginated check runs and commit statuses.
 Required checks must succeed. Only the explicitly advisory Swarm lockfile check
 can fail without blocking, unless branch protection makes it mandatory. An
