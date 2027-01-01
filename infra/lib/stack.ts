@@ -198,6 +198,10 @@ export class GitHubAgentStack extends cdk.Stack {
       actions: ["s3:DeleteObject", "s3:DeleteObjectVersion"],
       resources: [workflowOriginBucket.arnForObjects("feedback-origins/*")],
     }));
+    // The retained archive must retain its conditional-write and deletion
+    // guard too; Bucket.RETAIN does not cascade to AWS::S3::BucketPolicy.
+    if (!workflowOriginBucket.policy) throw new Error("Workflow origin bucket policy missing");
+    workflowOriginBucket.policy.applyRemovalPolicy(cdk.RemovalPolicy.RETAIN);
 
     // -------------------------------------------------------
     // ECS Cluster

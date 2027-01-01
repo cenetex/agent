@@ -7,9 +7,12 @@ const [originId, bucket] = entries.find(([id, value]) => id.startsWith('Workflow
 assert.ok(originId, 'origin bucket missing');
 assert.equal(bucket.Properties.VersioningConfiguration.Status, 'Enabled');
 assert.equal(bucket.DeletionPolicy, 'Retain');
+assert.equal(bucket.UpdateReplacePolicy, 'Retain');
 assert.ok(bucket.Properties.LifecycleConfiguration.Rules.every(rule => rule.ExpirationInDays === undefined && rule.NoncurrentVersionExpiration === undefined));
 const [, policy] = entries.find(([, value]) => value.Type === 'AWS::S3::BucketPolicy' && value.Properties.Bucket.Ref === originId) ?? [];
 assert.ok(policy, 'origin bucket policy missing');
+assert.equal(policy.DeletionPolicy, 'Retain');
+assert.equal(policy.UpdateReplacePolicy, 'Retain');
 const statements = policy.Properties.PolicyDocument.Statement;
 const actions = statement => [statement.Action].flat();
 assert.ok(statements.some(s => s.Effect === 'Deny' && actions(s).includes('s3:PutObject') && s.Condition?.StringNotEquals?.['s3:if-none-match'] === '*'));
