@@ -49,8 +49,12 @@ describe('automated review flow', () => {
   });
 
   it('builds the review image on every deploy', () => {
-    expect(deploy).toContain('-f Dockerfile.review');
-    expect(deploy).toContain('${{ env.ECR_REVIEW_REPO }}:latest');
+    expect(deploy).toContain('scripts/release-pair.sh');
+    const pair = readFileSync(resolve(repoRoot, 'scripts/release-pair.sh'), 'utf8');
+    expect(pair).toContain('-f agent/Dockerfile.review');
+    expect(pair).not.toContain(':latest');
+    expect(pair).toContain('--parameters ReviewDigest=');
+    expect(pair.indexOf('docker push')).toBeLessThan(pair.indexOf('--parameters WorkerDigest='));
   });
 
   it('reviews human-authored PRs, not only bot PRs', () => {

@@ -24,16 +24,21 @@ runs:
         npm ci
         npm run build
         npm test
+        npx cdk synth --quiet --no-lookups
+        node ../scripts/check-image-pair.mjs cdk.out/GitHubAgentStack.template.json
 
     - name: Validate agent shell scripts
       shell: bash
       run: |
+        scripts/test-release-pair.sh
         cd agent
         npm ci
         npm run build
         bash -n entrypoint.sh
         bash -n review-entrypoint.sh
         bash -n lib/common.sh
+        bash -n lib/feedback.sh
+        node --test lib/checks.test.mjs ../scripts/feedback-metrics.test.mjs
         bash -n lib/orchestrate-lint.sh
         bash -n lib/lint-loop.sh
 

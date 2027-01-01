@@ -4,8 +4,9 @@ set -euo pipefail
 # --- Configuration ---
 AWS_REGION="${AWS_REGION:-us-east-1}"
 ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
-ECR_REPO="${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/github-agent"
-REVIEW_ECR_REPO="${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/github-agent-review"
+export REGISTRY="${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+export BUILD_TAG="$(git rev-parse HEAD)-local-$(date +%s)"
+export AWS_REGION
 
 echo "=== Step 1: Install dependencies ==="
 npm ci
@@ -29,31 +30,17 @@ npm run build
 bash -n entrypoint.sh
 bash -n review-entrypoint.sh
 bash -n lib/common.sh
+bash -n lib/feedback.sh
+node --test lib/checks.test.mjs ../scripts/feedback-metrics.test.mjs
 bash -n lib/orchestrate-lint.sh
 bash -n lib/lint-loop.sh
 cd ..
 
 echo ""
-echo "=== Step 3: Deploy CDK stack ==="
-cd infra
-npx cdk deploy --require-approval never --outputs-file ../cdk-outputs.json
-cd ..
+echo "=== Steps 3 and 4: Publish and verify the image pair before promotion ==="
+aws ecr get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin "$REGISTRY"
+scripts/release-pair.sh
 
-echo ""
-echo "=== Step 4: Build & push Docker images ==="
-aws ecr get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin "${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
-
-cd agent
-docker build --platform linux/amd64 --load -t github-agent .
-docker tag github-agent:latest "${ECR_REPO}:latest"
-docker push "${ECR_REPO}:latest"
-
-docker build --platform linux/amd64 --load -f Dockerfile.review -t github-agent-review .
-docker tag github-agent-review:latest "${REVIEW_ECR_REPO}:latest"
-docker push "${REVIEW_ECR_REPO}:latest"
-cd ..
-
-echo ""
 echo "=== Step 5: Set secrets ==="
 echo "Update these SSM parameters with real values:"
 echo "  aws ssm put-parameter --name /github-agent/GITHUB_TOKEN --value 'ghp_xxx' --type String --overwrite"

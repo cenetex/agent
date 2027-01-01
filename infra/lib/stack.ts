@@ -1,3 +1,4 @@
+import { verifiedImages } from "./verified-images";
 import * as cdk from "aws-cdk-lib";
 import * as ec2 from "aws-cdk-lib/aws-ec2";
 import * as ecs from "aws-cdk-lib/aws-ecs";
@@ -30,6 +31,34 @@ const MONITORED_REPOS = DEFAULT_MONITORED_REPOS.join(",");
 export class GitHubAgentStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
     super(scope, id, props);
+
+    // -------------------------------------------------------
+    // ECR Repositories
+    // -------------------------------------------------------
+    const repository = new ecr.Repository(this, "AgentRepo", {
+      repositoryName: "github-agent",
+      removalPolicy: cdk.RemovalPolicy.RETAIN,
+      lifecycleRules: [
+        {
+          tagStatus: ecr.TagStatus.UNTAGGED,
+          maxImageAge: cdk.Duration.days(7),
+        },
+      ],
+    });
+
+    const reviewRepository = new ecr.Repository(this, "ReviewAgentRepo", {
+      repositoryName: "github-agent-review",
+      removalPolicy: cdk.RemovalPolicy.RETAIN,
+      lifecycleRules: [
+        {
+          tagStatus: ecr.TagStatus.UNTAGGED,
+          maxImageAge: cdk.Duration.days(7),
+        },
+      ],
+    });
+
+    // Used by the first deployment only, before the registries exist.
+    if (this.node.tryGetContext("registriesOnly") === "true") return;
 
     const ssmParamArns = [
       PARAM_GITHUB_APP_ID,
@@ -142,37 +171,17 @@ export class GitHubAgentStack extends cdk.Stack {
     });
 
     // -------------------------------------------------------
-    // ECR Repositories
-    // -------------------------------------------------------
-    const repository = new ecr.Repository(this, "AgentRepo", {
-      repositoryName: "github-agent",
-      removalPolicy: cdk.RemovalPolicy.RETAIN,
-      lifecycleRules: [
-        {
-          maxImageCount: 5,
-          description: "Keep only 5 images",
-        },
-      ],
-    });
-
-    const reviewRepository = new ecr.Repository(this, "ReviewAgentRepo", {
-      repositoryName: "github-agent-review",
-      removalPolicy: cdk.RemovalPolicy.RETAIN,
-      lifecycleRules: [
-        {
-          maxImageCount: 5,
-          description: "Keep only 5 images",
-        },
-      ],
-    });
-
-    // -------------------------------------------------------
     // ECS Cluster
     // -------------------------------------------------------
     const cluster = new ecs.Cluster(this, "AgentCluster", {
       vpc,
       clusterName: "github-agent",
       enableFargateCapacityProviders: true,
+    });
+
+    const images = verifiedImages(this, repository, reviewRepository, {
+      cluster: cluster.clusterArn, subnets: agentSubnets.map(s => s.subnetId),
+      securityGroup: taskSecurityGroup.securityGroupId, publicIp: taskAssignPublicIp,
     });
 
     // -------------------------------------------------------
@@ -202,7 +211,7 @@ export class GitHubAgentStack extends cdk.Stack {
     const containerName = "agent";
 
     taskDefinition.addContainer(containerName, {
-      image: ecs.ContainerImage.fromEcrRepository(repository, "latest"),
+      image: images.worker,
       logging: ecs.LogDrivers.awsLogs({
         streamPrefix: "github-agent",
         logRetention: logs.RetentionDays.TWO_WEEKS,
@@ -240,7 +249,7 @@ export class GitHubAgentStack extends cdk.Stack {
     const reviewContainerName = "review-agent";
 
     reviewTaskDefinition.addContainer(reviewContainerName, {
-      image: ecs.ContainerImage.fromEcrRepository(reviewRepository, "latest"),
+      image: images.review,
       logging: ecs.LogDrivers.awsLogs({
         streamPrefix: "github-agent-review",
         logRetention: logs.RetentionDays.TWO_WEEKS,
@@ -340,7 +349,7 @@ export class GitHubAgentStack extends cdk.Stack {
     const diagnosticContainerName = "diagnostic-agent";
 
     diagnosticTaskDefinition.addContainer(diagnosticContainerName, {
-      image: ecs.ContainerImage.fromEcrRepository(repository, "latest"),
+      image: images.worker,
       logging: ecs.LogDrivers.awsLogs({
         streamPrefix: "github-agent-diagnostic",
         logRetention: logs.RetentionDays.TWO_WEEKS,
@@ -352,13 +361,23 @@ export class GitHubAgentStack extends cdk.Stack {
       },
     });
 
+    // No production task definition can change before both probes pass.
+    // CloudFormation rolls back the stack as a unit on an update failure.
+    for (const definition of [taskDefinition, reviewTaskDefinition, diagnosticTaskDefinition]) {
+      const resource = definition.node.defaultChild as cdk.CfnResource;
+      resource.node.addDependency(images.gate);
+      resource.applyRemovalPolicy(cdk.RemovalPolicy.RETAIN, { applyToUpdateReplacePolicy: true });
+    }
+    new cdk.CfnOutput(this, "WorkerRevision", { value: taskDefinition.taskDefinitionArn });
+    new cdk.CfnOutput(this, "ReviewRevision", { value: reviewTaskDefinition.taskDefinitionArn });
+
     // -------------------------------------------------------
     // Lambda — Webhook Handler
     // -------------------------------------------------------
     const webhookHandler = new NodejsFunction(this, "WebhookHandler", {
       entry: path.join(__dirname, "webhook-handler.ts"),
       handler: "handler",
-      runtime: lambda.Runtime.NODEJS_20_X,
+      runtime: lambda.Runtime.NODEJS_22_X,
       architecture: lambda.Architecture.ARM_64,
       timeout: cdk.Duration.seconds(30),
       memorySize: 256,
@@ -437,7 +456,7 @@ export class GitHubAgentStack extends cdk.Stack {
     const stripeWebhookHandler = new NodejsFunction(this, "StripeWebhookHandler", {
       entry: path.join(__dirname, "stripe-webhook-handler.ts"),
       handler: "handler",
-      runtime: lambda.Runtime.NODEJS_20_X,
+      runtime: lambda.Runtime.NODEJS_22_X,
       architecture: lambda.Architecture.ARM_64,
       timeout: cdk.Duration.seconds(30),
       memorySize: 256,
@@ -471,7 +490,7 @@ export class GitHubAgentStack extends cdk.Stack {
     const reviewHandler = new NodejsFunction(this, "ReviewHandler", {
       entry: path.join(__dirname, "review-handler.ts"),
       handler: "handler",
-      runtime: lambda.Runtime.NODEJS_20_X,
+      runtime: lambda.Runtime.NODEJS_22_X,
       architecture: lambda.Architecture.ARM_64,
       timeout: cdk.Duration.minutes(5),
       memorySize: 512,
@@ -530,7 +549,7 @@ export class GitHubAgentStack extends cdk.Stack {
     const cleanupFunction = new NodejsFunction(this, "CleanupFunction", {
       entry: path.join(__dirname, "cleanup-handler.ts"),
       handler: "handler",
-      runtime: lambda.Runtime.NODEJS_20_X,
+      runtime: lambda.Runtime.NODEJS_22_X,
       architecture: lambda.Architecture.ARM_64,
       timeout: cdk.Duration.minutes(5),
       memorySize: 512,
@@ -605,7 +624,7 @@ export class GitHubAgentStack extends cdk.Stack {
     const mergeTriageHandler = new NodejsFunction(this, "MergeTriageHandler", {
       entry: path.join(__dirname, "merge-triage-handler.ts"),
       handler: "handler",
-      runtime: lambda.Runtime.NODEJS_20_X,
+      runtime: lambda.Runtime.NODEJS_22_X,
       architecture: lambda.Architecture.ARM_64,
       timeout: cdk.Duration.minutes(5),
       memorySize: 512,
@@ -651,7 +670,7 @@ export class GitHubAgentStack extends cdk.Stack {
     const dailyDigestFunction = new NodejsFunction(this, "DailyDigestFunction", {
       entry: path.join(__dirname, "daily-digest-handler.ts"),
       handler: "handler",
-      runtime: lambda.Runtime.NODEJS_20_X,
+      runtime: lambda.Runtime.NODEJS_22_X,
       architecture: lambda.Architecture.ARM_64,
       timeout: cdk.Duration.minutes(5),
       memorySize: 512,
@@ -693,7 +712,7 @@ export class GitHubAgentStack extends cdk.Stack {
     const creditRescanFunction = new NodejsFunction(this, "CreditRescanFunction", {
       entry: path.join(__dirname, "credit-rescan-handler.ts"),
       handler: "handler",
-      runtime: lambda.Runtime.NODEJS_20_X,
+      runtime: lambda.Runtime.NODEJS_22_X,
       architecture: lambda.Architecture.ARM_64,
       timeout: cdk.Duration.minutes(5),
       memorySize: 512,
@@ -730,7 +749,7 @@ export class GitHubAgentStack extends cdk.Stack {
     const qaFunction = new NodejsFunction(this, "QAFunction", {
       entry: path.join(__dirname, "qa-trigger.ts"),
       handler: "handler",
-      runtime: lambda.Runtime.NODEJS_20_X,
+      runtime: lambda.Runtime.NODEJS_22_X,
       architecture: lambda.Architecture.ARM_64,
       timeout: cdk.Duration.minutes(5),
       memorySize: 256,
@@ -775,7 +794,7 @@ export class GitHubAgentStack extends cdk.Stack {
     const canaryFunction = new NodejsFunction(this, "CanaryFunction", {
       entry: path.join(__dirname, "canary-handler.ts"),
       handler: "handler",
-      runtime: lambda.Runtime.NODEJS_20_X,
+      runtime: lambda.Runtime.NODEJS_22_X,
       architecture: lambda.Architecture.ARM_64,
       timeout: cdk.Duration.minutes(5),
       memorySize: 256,
@@ -824,7 +843,7 @@ export class GitHubAgentStack extends cdk.Stack {
     const escalationHandler = new NodejsFunction(this, "EscalationHandler", {
       entry: path.join(__dirname, "escalation-handler.ts"),
       handler: "handler",
-      runtime: lambda.Runtime.NODEJS_20_X,
+      runtime: lambda.Runtime.NODEJS_22_X,
       architecture: lambda.Architecture.ARM_64,
       timeout: cdk.Duration.minutes(5),
       memorySize: 256,
@@ -866,7 +885,7 @@ export class GitHubAgentStack extends cdk.Stack {
     const taskStatusHandler = new NodejsFunction(this, "TaskStatusHandler", {
       entry: path.join(__dirname, "task-status-handler.ts"),
       handler: "handler",
-      runtime: lambda.Runtime.NODEJS_20_X,
+      runtime: lambda.Runtime.NODEJS_22_X,
       architecture: lambda.Architecture.ARM_64,
       timeout: cdk.Duration.minutes(5),
       memorySize: 256,
@@ -908,7 +927,7 @@ export class GitHubAgentStack extends cdk.Stack {
     const groomingHandler = new NodejsFunction(this, "GroomingHandler", {
       entry: path.join(__dirname, "grooming-handler.ts"),
       handler: "handler",
-      runtime: lambda.Runtime.NODEJS_20_X,
+      runtime: lambda.Runtime.NODEJS_22_X,
       architecture: lambda.Architecture.ARM_64,
       timeout: cdk.Duration.minutes(5),
       memorySize: 256,
@@ -948,7 +967,7 @@ export class GitHubAgentStack extends cdk.Stack {
     const triageHandler = new NodejsFunction(this, "TriageHandler", {
       entry: path.join(__dirname, "triage-handler.ts"),
       handler: "handler",
-      runtime: lambda.Runtime.NODEJS_20_X,
+      runtime: lambda.Runtime.NODEJS_22_X,
       architecture: lambda.Architecture.ARM_64,
       timeout: cdk.Duration.minutes(5),
       memorySize: 512,
@@ -1017,7 +1036,7 @@ export class GitHubAgentStack extends cdk.Stack {
     const digestPublisherFunction = new NodejsFunction(this, "DigestPublisherFunction", {
       entry: path.join(__dirname, "digest-publisher.ts"),
       handler: "handler",
-      runtime: lambda.Runtime.NODEJS_20_X,
+      runtime: lambda.Runtime.NODEJS_22_X,
       architecture: lambda.Architecture.ARM_64,
       timeout: cdk.Duration.minutes(2),
       memorySize: 256,
@@ -1059,7 +1078,7 @@ export class GitHubAgentStack extends cdk.Stack {
     const collectorFunction = new NodejsFunction(this, "UnblockerCollector", {
       entry: path.join(__dirname, "unblocker/collector.ts"),
       handler: "handler",
-      runtime: lambda.Runtime.NODEJS_20_X,
+      runtime: lambda.Runtime.NODEJS_22_X,
       architecture: lambda.Architecture.ARM_64,
       timeout: cdk.Duration.minutes(5),
       memorySize: 512,
@@ -1125,7 +1144,7 @@ export class GitHubAgentStack extends cdk.Stack {
     const dispatcherFunction = new NodejsFunction(this, "UnblockerDispatcher", {
       entry: path.join(__dirname, "unblocker/dispatcher.ts"),
       handler: "handler",
-      runtime: lambda.Runtime.NODEJS_20_X,
+      runtime: lambda.Runtime.NODEJS_22_X,
       architecture: lambda.Architecture.ARM_64,
       timeout: cdk.Duration.minutes(5),
       memorySize: 512,

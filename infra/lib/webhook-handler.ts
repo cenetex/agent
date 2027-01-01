@@ -1,3 +1,4 @@
+import { lookupFeedbackTask, saveFeedback } from "./feedback";
 import { createHmac } from "crypto";
 import {
   ECSClient,
@@ -17,18 +18,13 @@ import {
   TaskPayload,
   IssueMetadata,
   generateTaskId,
-  generateExampleId,
   createRepoSlug,
-  createFeedbackExamplePath,
-  createFeedbackIndexPath,
   getInstallationToken,
   createInitialTaskMetadata,
   createArtifactKeys,
   type TaskEnvironment,
   type GitHubAppConfig,
   type TaskMetadata,
-  type FeedbackExample,
-  type FeedbackExampleIndex,
   getModelCost,
   type EscalationConfig,
   createEscalationConfigPath,
@@ -474,60 +470,6 @@ To prevent auto-merge, remove the \`${REVIEW_APPROVED_LABEL}\` label or add the 
   await addIssueComment(repoOwner, repoName, prNumber, token, messageBody);
 
   console.log(`Auto-merge scheduled for PR ${prNumber} at ${mergeTime.toISOString()} (${holdPeriodMinutes} minute hold period)`);
-}
-
-async function lookupTaskMetadataForPR(
-  repoSlug: string,
-  prNumber: number
-): Promise<TaskMetadata | null> {
-  try {
-    // Search for task metadata that references this PR
-    // Path pattern: tasks/{repoSlug}/**/metadata.json
-    const prefix = `tasks/${repoSlug}/`;
-    const listResult = await s3.send(new ListObjectsV2Command({
-      Bucket: ARTIFACTS_BUCKET,
-      Prefix: prefix,
-      MaxKeys: 1000,
-    }));
-
-    if (!listResult.Contents) {
-      return null;
-    }
-
-    // Search through metadata files for one that matches this PR
-    const metadataKeys = listResult.Contents
-      .filter((obj: any) => obj.Key?.endsWith('/metadata.json'))
-      .map((obj: any) => obj.Key!);
-
-    for (const metadataKey of metadataKeys) {
-      const result = await s3.send(new GetObjectCommand({
-        Bucket: ARTIFACTS_BUCKET,
-        Key: metadataKey,
-      }));
-
-      if (!result.Body) continue;
-
-      try {
-        const content = await result.Body.transformToString() as string;
-        const metadata = JSON.parse(content) as TaskMetadata;
-
-        // Check if this task created the PR we're looking at
-        if (metadata.task_mode === "pull_request" &&
-            metadata.issue_number === prNumber &&
-            metadata.status === "succeeded") {
-          return metadata;
-        }
-      } catch {
-        // Skip malformed metadata files
-        continue;
-      }
-    }
-
-    return null;
-  } catch (error) {
-    console.error(`Failed to lookup task metadata for PR #${prNumber}:`, error);
-    return null;
-  }
 }
 
 /**
@@ -1878,126 +1820,20 @@ Add ${followUpType} for the changes introduced in the merged PR above.
 }
 
 async function recordFeedbackExample(
-  repoOwner: string,
-  repoName: string,
-  prNumber: number,
-  taskMetadata: TaskMetadata,
-  outcome: "merged" | "closed",
-  token: string
-): Promise<void> {
+  task: TaskPayload, pr: number, outcome: "merged" | "closed", closedAt: string, token: string
+): Promise<boolean> {
+  if (task.issue_metadata.title.startsWith("Canary: daily dispatch chain check")) return false;
+  let diff: string | undefined;
   try {
-    const repoSlug = createRepoSlug(repoOwner, repoName);
-    const exampleId = generateExampleId();
-    const now = new Date().toISOString();
-
-    // Fetch PR diff (truncate to 5KB for context)
-    let prDiff: string | undefined;
-    try {
-      const diffResponse = await githubRequest(
-        `/repos/${repoOwner}/${repoName}/pulls/${prNumber}`,
-        token,
-        { headers: { Accept: "application/vnd.github.v3.diff" } },
-        [200]
-      );
-      const diffContent = await diffResponse.text();
-      prDiff = diffContent.substring(0, 5000); // Truncate to 5KB
-      console.log(`Fetched PR diff (${prDiff.length} bytes)`);
-    } catch (error) {
-      console.warn(`Failed to fetch PR diff: ${error}`);
-    }
-
-    // Create feedback example record
-    const feedbackExample: FeedbackExample = {
-      example_id: exampleId,
-      repo_slug: repoSlug,
-      task_type: taskMetadata.task_mode as "issue" | "pull_request",
-      outcome,
-      task_id: taskMetadata.task_id,
-      task_payload: {
-        task_id: taskMetadata.task_id,
-        repo_slug: taskMetadata.repo_slug,
-        requested_ref: taskMetadata.requested_ref,
-        resolved_commit_sha: taskMetadata.resolved_commit_sha,
-        issue_metadata: taskMetadata.issue_metadata,
-        task_mode: taskMetadata.task_mode as "issue" | "pull_request" | "planning",
-        created_at: taskMetadata.created_at,
-      },
-      pr_diff: prDiff,
-      created_at: taskMetadata.created_at,
-      outcome_at: now,
-    };
-
-    // Store feedback example to S3
-    const exampleKey = createFeedbackExamplePath(repoSlug, outcome, exampleId);
-    await s3.send(
-      new PutObjectCommand({
-        Bucket: ARTIFACTS_BUCKET,
-        Key: exampleKey,
-        Body: JSON.stringify(feedbackExample, null, 2),
-        ContentType: "application/json",
-      })
+    const response = await githubRequest(
+      `/repos/${task.repo_slug}/pulls/${pr}`, token,
+      { headers: { Accept: "application/vnd.github.v3.diff" } }, [200]
     );
-    console.log(`Stored feedback example at ${exampleKey}`);
-
-    // Update rolling index
-    const indexKey = createFeedbackIndexPath(
-      repoSlug,
-      taskMetadata.task_mode as "issue" | "pull_request"
-    );
-
-    let index: FeedbackExampleIndex = {
-      repo_slug: repoSlug,
-      task_type: taskMetadata.task_mode as "issue" | "pull_request",
-      examples: [],
-      updated_at: now,
-    };
-
-    // Fetch existing index if it exists
-    try {
-      const indexResult = await s3.send(
-        new GetObjectCommand({
-          Bucket: ARTIFACTS_BUCKET,
-          Key: indexKey,
-        })
-      );
-      if (indexResult.Body) {
-        const indexContent = await indexResult.Body.transformToString();
-        index = JSON.parse(indexContent) as FeedbackExampleIndex;
-      }
-    } catch {
-      // Index doesn't exist yet, use default
-      console.log(`Creating new index at ${indexKey}`);
-    }
-
-    // Add new example to index
-    index.examples.push({
-      example_id: exampleId,
-      outcome,
-      created_at: taskMetadata.created_at,
-      outcome_at: now,
-    });
-
-    // Keep only last 100 examples in index
-    if (index.examples.length > 100) {
-      index.examples = index.examples.slice(-100);
-    }
-
-    index.updated_at = now;
-
-    // Store updated index
-    await s3.send(
-      new PutObjectCommand({
-        Bucket: ARTIFACTS_BUCKET,
-        Key: indexKey,
-        Body: JSON.stringify(index, null, 2),
-        ContentType: "application/json",
-      })
-    );
-    console.log(`Updated feedback index at ${indexKey}`);
+    diff = (await response.text()).slice(0, 5000);
   } catch (error) {
-    console.error(`Failed to record feedback example: ${error}`);
-    // Don't fail the entire handler if feedback recording fails
+    console.warn("Could not retrieve PR diff", error);
   }
+  return saveFeedback(s3, ARTIFACTS_BUCKET, task, pr, outcome, closedAt, diff);
 }
 
 async function storeTaskMetadata(
@@ -3451,20 +3287,18 @@ export async function handler(event: {
       );
 
       // Look up if this PR was created by an agent task
-      const taskMetadata = await lookupTaskMetadataForPR(repoSlug, prNumber);
+      const taskMetadata = await lookupFeedbackTask(s3, ARTIFACTS_BUCKET, repoSlug, prNumber);
 
       if (taskMetadata) {
         console.log(`PR #${prNumber} was created by agent task ${taskMetadata.task_id}, recording feedback and creating follow-up issue`);
 
         // Record feedback example for this merged PR
-        await recordFeedbackExample(
-          repoOwner,
-          repoName,
-          prNumber,
-          taskMetadata,
-          "merged",
-          githubToken
+        const recorded = await recordFeedbackExample(
+          taskMetadata, prNumber, "merged", payload.pull_request.closed_at, githubToken
         );
+        if (!recorded) {
+          return { statusCode: 200, body: JSON.stringify({ message: "No new feedback", prNumber }) };
+        }
 
         // Create follow-up issue
         const followUpUrl = await createFollowUpIssue(
@@ -3529,19 +3363,14 @@ export async function handler(event: {
       const githubToken = await getInstallationToken(repoOwner, repoName, appConfig);
 
       // Look up if this PR was created by an agent task
-      const taskMetadata = await lookupTaskMetadataForPR(repoSlug, prNumber);
+      const taskMetadata = await lookupFeedbackTask(s3, ARTIFACTS_BUCKET, repoSlug, prNumber);
 
       if (taskMetadata) {
         console.log(`PR #${prNumber} was created by agent task ${taskMetadata.task_id}, recording as failed example`);
 
         // Record feedback example with outcome: "closed"
         await recordFeedbackExample(
-          repoOwner,
-          repoName,
-          prNumber,
-          taskMetadata,
-          "closed",
-          githubToken
+          taskMetadata, prNumber, "closed", payload.pull_request.closed_at, githubToken
         );
 
         return {

@@ -11,8 +11,6 @@ concurrency:
 
 env:
   AWS_REGION: us-east-1
-  ECR_REPO: github-agent
-  ECR_REVIEW_REPO: github-agent-review
 
 permissions:
   id-token: write
@@ -36,25 +34,8 @@ jobs:
         id: ecr-login
         uses: aws-actions/amazon-ecr-login@v2
 
-      - name: CDK deploy
-        run: cd infra && npx cdk deploy --require-approval never --outputs-file ../cdk-outputs.json
-
-      - name: Build and push agent image
-        run: |
-          cd agent
-          docker build --platform linux/amd64 -t ${{ env.ECR_REPO }} .
-          docker run --rm --entrypoint /bin/bash ${{ env.ECR_REPO }} -c \
-            'source /lib/common.sh; configure_codex_openrouter task; check_codex_task_sandbox'
-          docker tag ${{ env.ECR_REPO }}:latest ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPO }}:latest
-          docker tag ${{ env.ECR_REPO }}:latest ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPO }}:${{ github.sha }}
-          docker push ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPO }}:latest
-          docker push ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPO }}:${{ github.sha }}
-
-      - name: Build and push review image
-        run: |
-          cd agent
-          docker build --platform linux/amd64 -f Dockerfile.review -t ${{ env.ECR_REVIEW_REPO }} .
-          docker tag ${{ env.ECR_REVIEW_REPO }}:latest ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REVIEW_REPO }}:latest
-          docker tag ${{ env.ECR_REVIEW_REPO }}:latest ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REVIEW_REPO }}:${{ github.sha }}
-          docker push ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REVIEW_REPO }}:latest
-          docker push ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REVIEW_REPO }}:${{ github.sha }}
+      - name: Publish the image pair, verify Fargate probes and promote with rollback
+        env:
+          REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+          BUILD_TAG: ${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+        run: scripts/release-pair.sh
