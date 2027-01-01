@@ -144,7 +144,7 @@ const READONLY_GITHUB_TOOLS: ToolPermission[] = [
 ];
 
 const FILE_TOOLS_WRITE: ToolPermission[] = [
-  { name: "filesystem", permissions: ["fs:write"] },
+  { name: "filesystem", permissions: ["fs:read", "fs:write"] },
 ];
 
 const FILE_TOOLS_READ: ToolPermission[] = [
@@ -223,7 +223,7 @@ export const ROLE_CONTRACTS: Record<RoleName, RoleContract> = {
     version: ROLE_CONTRACT_VERSION,
     role: "developer",
     tools: [...GIT_TOOLS, ...GITHUB_TOOLS, ...FILE_TOOLS_WRITE],
-    permissions: ["repo:read", "repo:write", "issues:write", "fs:write"],
+    permissions: ["repo:read", "repo:write", "issues:write", "fs:read", "fs:write"],
     acceptance_criteria: CODE_CHANGE_CRITERIA,
     verifier: { name: "task-status-verifier", version: "1" },
     allowed_modes: ["issue", "pull_request"],
@@ -253,7 +253,7 @@ export const ROLE_CONTRACTS: Record<RoleName, RoleContract> = {
     version: ROLE_CONTRACT_VERSION,
     role: "archivist",
     tools: [...FILE_TOOLS_WRITE],
-    permissions: ["fs:write"],
+    permissions: ["fs:read", "fs:write"],
     acceptance_criteria: ARCHIVE_CRITERIA,
     verifier: { name: "archive-verifier", version: "1" },
     allowed_modes: ["planning"],
@@ -273,7 +273,7 @@ export const ROLE_CONTRACTS: Record<RoleName, RoleContract> = {
     version: ROLE_CONTRACT_VERSION,
     role: "trainer",
     tools: [...FILE_TOOLS_WRITE],
-    permissions: ["fs:write"],
+    permissions: ["fs:read", "fs:write"],
     acceptance_criteria: TRAINING_CRITERIA,
     verifier: { name: "training-verifier", version: "1" },
     allowed_modes: ["planning"],

@@ -3,13 +3,15 @@
  *
  * This module enforces that:
  * 1. Dispatch rejects a role whose requested tool is not in its role contract.
- * 2. Execution rejects a tool call whose permission is absent from the task capability packet.
- * 3. Read-only roles cannot call write, push, merge, label, credit, or deployment tools.
- * 4. Every tool call emits an evidence record.
- * 5. Denied calls are recorded as explicit failures.
+ * 2. The authorization check requires both packet membership and the permission
+ *    of the actual operation, not just any permission for a mixed tool.
+ * 3. Read-only roles cannot authorize write operations.
+ * 4. Decisions emit authorization evidence, never fabricated execution receipts.
  *
- * Uses the existing capability packet (ResolvedRole), parent-owned tool boundary,
- * and token/lease checks. Does not introduce a second permission system.
+ * This is a policy check, NOT a tool executor. The trusted worker/broker still
+ * owns token/lease checks, target/branch/path scoping, safe argument handling,
+ * actual execution, and observation of effects. The packet is supplied by that
+ * trusted caller, not by the requesting agent.
  */
 import type { ResolvedRole, MutationPolicy } from "./role-contracts";
 
@@ -37,13 +39,13 @@ export interface ToolDefinition {
   input_schema: Record<string, unknown>;
   /** Output schema (JSON-schema-style object). */
   output_schema: Record<string, unknown>;
-  /** Permissions that can grant access to this tool (role must hold at least one). */
+  /** Potential permissions at dispatch; the concrete operation may require a narrower one. */
   permissions: string[];
   /** Mutation level of this tool. */
   mutation_level: MutationLevel;
-  /** Whether this tool emits evidence of its execution. */
+  /** Whether authorization decisions are recorded for this tool. */
   emits_evidence: true;
-  /** Categories that classify the tool (used for read-only enforcement). */
+  /** Categories at dispatch; mixed-tool operations also have a mutation level. */
   categories: ToolCategory[];
 }
 
@@ -52,26 +54,24 @@ export interface ToolDefinition {
  * Every tool that an agent may invoke must be declared here with stable
  * name, version, schemas, permissions, mutation level, and evidence policy.
  *
- * The `permissions` field lists ALL permissions that can grant access to the
- * tool. A role must hold at least one of these to use the tool. This lets a
- * single tool (e.g. "filesystem") serve both read-only roles (fs:read) and
- * write roles (fs:write) without requiring a separate permission system.
+ * Catalog permissions are candidates for dispatch. Mixed tools are narrowed
+ * to the actual operation at the authorization boundary.
  */
 export const TOOL_CATALOG: Record<string, ToolDefinition> = {
   git: {
     name: "git",
-    version: "1",
-    input_schema: { type: "object", properties: { command: { type: "string" }, args: { type: "array" } } },
+    version: "2",
+    input_schema: { type: "object", required: ["command"], properties: { command: { type: "string" }, args: { type: "array", items: { type: "string" } } } },
     output_schema: { type: "object", properties: { stdout: { type: "string" }, exit_code: { type: "number" } } },
-    permissions: ["repo:read", "repo:write"],
+    permissions: ["repo:write"],
     mutation_level: "write",
     emits_evidence: true,
     categories: ["read", "write", "push"],
   },
   "github-api": {
     name: "github-api",
-    version: "1",
-    input_schema: { type: "object", properties: { method: { type: "string" }, path: { type: "string" } } },
+    version: "2",
+    input_schema: { type: "object", required: ["method", "path"], properties: { method: { type: "string" }, path: { type: "string" }, body: { type: "object" } } },
     output_schema: { type: "object", properties: { status: { type: "number" }, body: { type: "object" } } },
     permissions: ["repo:read", "issues:read", "issues:write"],
     mutation_level: "write",
@@ -80,8 +80,8 @@ export const TOOL_CATALOG: Record<string, ToolDefinition> = {
   },
   filesystem: {
     name: "filesystem",
-    version: "1",
-    input_schema: { type: "object", properties: { path: { type: "string" }, content: { type: "string" } } },
+    version: "2",
+    input_schema: { type: "object", required: ["path"], properties: { path: { type: "string" }, content: { type: "string" } } },
     output_schema: { type: "object", properties: { bytes_written: { type: "number" } } },
     permissions: ["fs:read", "fs:write"],
     mutation_level: "write",
@@ -90,8 +90,8 @@ export const TOOL_CATALOG: Record<string, ToolDefinition> = {
   },
   "github-label": {
     name: "github-label",
-    version: "1",
-    input_schema: { type: "object", properties: { labels: { type: "array" } } },
+    version: "2",
+    input_schema: { type: "object", required: ["labels"], properties: { labels: { type: "array", items: { type: "string" } } } },
     output_schema: { type: "object", properties: { applied: { type: "boolean" } } },
     permissions: ["issues:write"],
     mutation_level: "write",
@@ -100,8 +100,8 @@ export const TOOL_CATALOG: Record<string, ToolDefinition> = {
   },
   "github-merge": {
     name: "github-merge",
-    version: "1",
-    input_schema: { type: "object", properties: { pr_number: { type: "number" } } },
+    version: "2",
+    input_schema: { type: "object", required: ["pr_number"], properties: { pr_number: { type: "number" } } },
     output_schema: { type: "object", properties: { merged: { type: "boolean" } } },
     permissions: ["repo:write"],
     mutation_level: "write",
@@ -110,8 +110,8 @@ export const TOOL_CATALOG: Record<string, ToolDefinition> = {
   },
   "github-push": {
     name: "github-push",
-    version: "1",
-    input_schema: { type: "object", properties: { branch: { type: "string" } } },
+    version: "2",
+    input_schema: { type: "object", required: ["branch"], properties: { branch: { type: "string" } } },
     output_schema: { type: "object", properties: { pushed: { type: "boolean" } } },
     permissions: ["repo:write"],
     mutation_level: "write",
@@ -120,8 +120,8 @@ export const TOOL_CATALOG: Record<string, ToolDefinition> = {
   },
   "github-deploy": {
     name: "github-deploy",
-    version: "1",
-    input_schema: { type: "object", properties: { environment: { type: "string" } } },
+    version: "2",
+    input_schema: { type: "object", required: ["environment"], properties: { environment: { type: "string" } } },
     output_schema: { type: "object", properties: { deployed: { type: "boolean" } } },
     permissions: ["deploy:write"],
     mutation_level: "write",
@@ -130,8 +130,8 @@ export const TOOL_CATALOG: Record<string, ToolDefinition> = {
   },
   "credit-charge": {
     name: "credit-charge",
-    version: "1",
-    input_schema: { type: "object", properties: { amount: { type: "number" } } },
+    version: "2",
+    input_schema: { type: "object", required: ["amount"], properties: { amount: { type: "number" } } },
     output_schema: { type: "object", properties: { charged: { type: "boolean" } } },
     permissions: ["credits:write"],
     mutation_level: "write",
@@ -141,7 +141,7 @@ export const TOOL_CATALOG: Record<string, ToolDefinition> = {
   // --- Operator read-only inspection tools ---
   "logs.describe": {
     name: "logs.describe",
-    version: "1",
+    version: "2",
     input_schema: { type: "object", properties: { log_group_name: { type: "string" }, log_stream_prefix: { type: "string" } } },
     output_schema: { type: "object", properties: { log_groups: { type: "array" } } },
     permissions: ["logs:read"],
@@ -151,8 +151,8 @@ export const TOOL_CATALOG: Record<string, ToolDefinition> = {
   },
   "logs.search": {
     name: "logs.search",
-    version: "1",
-    input_schema: { type: "object", properties: { log_group_name: { type: "string" }, filter_pattern: { type: "string" }, start_time: { type: "string" }, end_time: { type: "string" } } },
+    version: "2",
+    input_schema: { type: "object", required: ["log_group_name"], properties: { log_group_name: { type: "string" }, filter_pattern: { type: "string" }, start_time: { type: "string" }, end_time: { type: "string" } } },
     output_schema: { type: "object", properties: { events: { type: "array" } } },
     permissions: ["logs:read"],
     mutation_level: "read",
@@ -161,8 +161,8 @@ export const TOOL_CATALOG: Record<string, ToolDefinition> = {
   },
   "logs.read": {
     name: "logs.read",
-    version: "1",
-    input_schema: { type: "object", properties: { log_group_name: { type: "string" }, log_stream_name: { type: "string" }, start_time: { type: "string" }, end_time: { type: "string" } } },
+    version: "2",
+    input_schema: { type: "object", required: ["log_group_name", "log_stream_name"], properties: { log_group_name: { type: "string" }, log_stream_name: { type: "string" }, start_time: { type: "string" }, end_time: { type: "string" } } },
     output_schema: { type: "object", properties: { events: { type: "array" } } },
     permissions: ["logs:read"],
     mutation_level: "read",
@@ -171,8 +171,8 @@ export const TOOL_CATALOG: Record<string, ToolDefinition> = {
   },
   "ecs.list_tasks": {
     name: "ecs.list_tasks",
-    version: "1",
-    input_schema: { type: "object", properties: { cluster: { type: "string" }, desired_status: { type: "string" } } },
+    version: "2",
+    input_schema: { type: "object", required: ["cluster"], properties: { cluster: { type: "string" }, desired_status: { type: "string" } } },
     output_schema: { type: "object", properties: { task_arns: { type: "array" } } },
     permissions: ["ecs:read"],
     mutation_level: "read",
@@ -181,8 +181,8 @@ export const TOOL_CATALOG: Record<string, ToolDefinition> = {
   },
   "ecs.describe_task": {
     name: "ecs.describe_task",
-    version: "1",
-    input_schema: { type: "object", properties: { cluster: { type: "string" }, task_arn: { type: "string" } } },
+    version: "2",
+    input_schema: { type: "object", required: ["cluster", "task_arn"], properties: { cluster: { type: "string" }, task_arn: { type: "string" } } },
     output_schema: { type: "object", properties: { task: { type: "object" } } },
     permissions: ["ecs:read"],
     mutation_level: "read",
@@ -191,8 +191,8 @@ export const TOOL_CATALOG: Record<string, ToolDefinition> = {
   },
   "s3.list_task_artifacts": {
     name: "s3.list_task_artifacts",
-    version: "1",
-    input_schema: { type: "object", properties: { bucket: { type: "string" }, prefix: { type: "string" } } },
+    version: "2",
+    input_schema: { type: "object", required: ["bucket"], properties: { bucket: { type: "string" }, prefix: { type: "string" } } },
     output_schema: { type: "object", properties: { keys: { type: "array" } } },
     permissions: ["s3:read"],
     mutation_level: "read",
@@ -201,8 +201,8 @@ export const TOOL_CATALOG: Record<string, ToolDefinition> = {
   },
   "s3.read_task_metadata": {
     name: "s3.read_task_metadata",
-    version: "1",
-    input_schema: { type: "object", properties: { bucket: { type: "string" }, key: { type: "string" } } },
+    version: "2",
+    input_schema: { type: "object", required: ["bucket", "key"], properties: { bucket: { type: "string" }, key: { type: "string" } } },
     output_schema: { type: "object", properties: { metadata: { type: "object" } } },
     permissions: ["s3:read"],
     mutation_level: "read",
@@ -211,8 +211,8 @@ export const TOOL_CATALOG: Record<string, ToolDefinition> = {
   },
   "github.read_issue": {
     name: "github.read_issue",
-    version: "1",
-    input_schema: { type: "object", properties: { repo: { type: "string" }, issue_number: { type: "number" } } },
+    version: "2",
+    input_schema: { type: "object", required: ["repo", "issue_number"], properties: { repo: { type: "string" }, issue_number: { type: "number" } } },
     output_schema: { type: "object", properties: { issue: { type: "object" } } },
     permissions: ["repo:read", "issues:read"],
     mutation_level: "read",
@@ -221,8 +221,8 @@ export const TOOL_CATALOG: Record<string, ToolDefinition> = {
   },
   "github.read_comments": {
     name: "github.read_comments",
-    version: "1",
-    input_schema: { type: "object", properties: { repo: { type: "string" }, issue_number: { type: "number" } } },
+    version: "2",
+    input_schema: { type: "object", required: ["repo", "issue_number"], properties: { repo: { type: "string" }, issue_number: { type: "number" } } },
     output_schema: { type: "object", properties: { comments: { type: "array" } } },
     permissions: ["repo:read", "issues:read"],
     mutation_level: "read",
@@ -251,10 +251,12 @@ export interface ToolCallEvidence {
   permission: string;
   /** Timestamp (ISO 8601). */
   timestamp: string;
+  /** This is an authorization decision, never an execution outcome. */
+  phase: "dispatch" | "authorization";
   /** Result state: "allowed" or "denied". */
   result_state: "allowed" | "denied";
-  /** Artifact/reference produced (or null for denied calls). */
-  artifact: string | null;
+  /** No tool has run; only the executor may produce an execution artifact. */
+  artifact: null;
 }
 
 /** Result of a tool call attempt — records both allowed and denied calls. */
@@ -271,8 +273,8 @@ export interface ToolCallResult {
   result_state: "allowed" | "denied";
   /** Human-readable reason for the decision. */
   reason: string;
-  /** Artifact or reference produced by the call (or null if denied). */
-  artifact: string | null;
+  /** An authorization decision cannot return an execution artifact. */
+  artifact: null;
   /** Evidence record — always present, even for denied calls. */
   evidence: ToolCallEvidence;
 }
@@ -335,7 +337,7 @@ export interface DispatchCheckResult {
  */
 export function getToolDefinition(toolName: string): ToolDefinition {
   const def = TOOL_CATALOG[toolName];
-  if (!def) {
+  if (!Object.hasOwn(TOOL_CATALOG, toolName) || !def) {
     throw new ToolEnforcementError(
       `Unknown tool: "${toolName}" is not in the tool catalog`,
       "unknown_tool"
@@ -367,7 +369,7 @@ export function assertToolInRoleContract(
 }
 
 /**
- * Execution-time check: reject a tool call whose permission is absent from
+ * Packet-level check: reject an unlisted tool or absent catalog permission in
  * the task capability packet.
  *
  * A tool declares the set of permissions that can grant access. The role
@@ -376,13 +378,20 @@ export function assertToolInRoleContract(
  *
  * @param packet The capability packet for this task.
  * @param toolName The tool being invoked.
- * @returns The tool definition if at least one permission is satisfied.
+ * @returns The tool definition if membership and a catalog permission are satisfied.
+ *          This alone does not authorize a concrete mixed-tool operation.
  */
 export function assertPermissionsInCapabilityPacket(
   packet: CapabilityPacket,
   toolName: string
 ): ToolDefinition {
   const toolDef = getToolDefinition(toolName);
+  if (!packet.tools.includes(toolName)) {
+    throw new ToolEnforcementError(
+      `Execution rejected: tool "${toolName}" is not in the capability packet; no permission to use it`,
+      "tool_not_in_packet"
+    );
+  }
   const hasPermission = toolDef.permissions.some((p) =>
     packet.permissions.includes(p)
   );
@@ -402,10 +411,8 @@ export function assertPermissionsInCapabilityPacket(
  * label, credit, or deployment tools.
  *
  * A tool is blocked for read-only roles if it has ANY blocked category.
- * Tools like "filesystem" and "github-api" do not carry blocked categories
- * (they only have "read"/"filesystem"), so they remain available to
- * read-only roles. The permission check independently ensures the role
- * can only perform operations its permissions allow.
+ * Mixed tools remain eligible for read-only dispatch, but authorization
+ * additionally rejects their concrete write operations.
  *
  * @throws if a read-only role attempts a blocked tool.
  */
@@ -413,6 +420,9 @@ export function assertReadOnlyNotViolated(
   packet: CapabilityPacket,
   toolName: string
 ): void {
+  if (!["read-only", "branch-write", "external-write"].includes(packet.mutation_policy)) {
+    throw new ToolEnforcementError("Unknown mutation policy in capability packet", "unknown_policy");
+  }
   if (packet.mutation_policy !== "read-only") {
     return;
   }
@@ -429,62 +439,159 @@ export function assertReadOnlyNotViolated(
   }
 }
 
-/**
- * Validate a tool call input against the tool's input schema.
- * Lightweight structural check — verifies required top-level keys are present
- * and basic type expectations are met.
- * @throws on malformed input.
- */
-export function validateToolInput(
-  toolName: string,
-  input: unknown
-): void {
-  if (input === null || input === undefined) {
-    throw new ToolEnforcementError(
-      `Malformed input for tool "${toolName}": input is null or undefined`,
-      "malformed_input"
-    );
+function isRecord(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function malformed(toolName: string, reason: string): never {
+  throw new ToolEnforcementError(
+    "Malformed input for tool \"" + toolName + "\": " + reason,
+    "malformed_input"
+  );
+}
+
+/** Reject missing, unexpected or malformed fields before classifying an operation. */
+export function validateToolInput(toolName: string, input: unknown): void {
+  if (!isRecord(input)) malformed(toolName, "expected an object");
+  const schema = getToolDefinition(toolName).input_schema;
+  const props = (schema.properties ?? {}) as Record<string, Record<string, unknown>>;
+  const required = (schema.required ?? []) as string[];
+  for (const key of required) {
+    const descriptor = Object.getOwnPropertyDescriptor(input, key);
+    if (!descriptor || !("value" in descriptor) || descriptor.value === undefined) {
+      malformed(toolName, 'field "' + key + '" is required');
+    }
   }
-  if (typeof input !== "object" || Array.isArray(input)) {
-    throw new ToolEnforcementError(
-      `Malformed input for tool "${toolName}": expected an object`,
-      "malformed_input"
-    );
-  }
-  const toolDef = getToolDefinition(toolName);
-  const schemaProps = (toolDef.input_schema.properties ?? {}) as Record<
-    string,
-    Record<string, unknown>
-  >;
-  const obj = input as Record<string, unknown>;
-  for (const [key, schema] of Object.entries(schemaProps)) {
-    if (!schema || typeof schema !== "object") continue;
-    const expectedType = schema.type;
-    const value = obj[key];
-    if (value === undefined) continue;
-    if (expectedType === "string" && typeof value !== "string") {
-      throw new ToolEnforcementError(
-        `Malformed input for tool "${toolName}": field "${key}" must be a string`,
-        "malformed_input"
-      );
+  for (const key of Reflect.ownKeys(input)) {
+    if (typeof key !== "string" || !Object.hasOwn(props, key)) {
+      malformed(toolName, "unexpected field " + String(key));
     }
-    if (expectedType === "number" && typeof value !== "number") {
-      throw new ToolEnforcementError(
-        `Malformed input for tool "${toolName}": field "${key}" must be a number`,
-        "malformed_input"
-      );
+    const descriptor = Object.getOwnPropertyDescriptor(input, key);
+    if (!descriptor || !("value" in descriptor)) malformed(toolName, "accessor field " + key);
+    const value = descriptor.value;
+    const type = props[key].type;
+    if (type === "string" && (typeof value !== "string" || (required.includes(key) && value.trim() === ""))) {
+      malformed(toolName, 'field "' + key + '" must be a string' + (required.includes(key) ? " (nonempty)" : ""));
     }
-    if (expectedType === "array" && !Array.isArray(value)) {
-      throw new ToolEnforcementError(
-        `Malformed input for tool "${toolName}": field "${key}" must be an array`,
-        "malformed_input"
-      );
+    if (type === "number" && (typeof value !== "number" || !Number.isFinite(value))) {
+      malformed(toolName, 'field "' + key + '" must be a number (finite)');
     }
+    if (type === "array") {
+      if (!Array.isArray(value)) malformed(toolName, 'field "' + key + '" must be an array');
+      if ((props[key].items as { type?: string } | undefined)?.type === "string") {
+        for (const element of value) {
+          if (typeof element !== "string") malformed(toolName, 'field "' + key + '" must contain only strings');
+        }
+      }
+    }
+    if (type === "object" && !isRecord(value)) malformed(toolName, 'field "' + key + '" must be an object');
   }
 }
 
+interface ToolOperation {
+  permissions: string[];
+  mutation_level: MutationLevel;
+}
+
+/** Exact concrete permission check for mixed tools. Unknown operations fail closed. */
+function resolveOperation(tool: ToolDefinition, input: Record<string, unknown>): ToolOperation {
+  const read = (permissions: string[]): ToolOperation => ({ permissions, mutation_level: "read" });
+  const write = (permissions: string[]): ToolOperation => ({ permissions, mutation_level: "write" });
+  const unsupported = (reason: string): never => {
+    throw new ToolEnforcementError(tool.name + ": unsupported operation (" + reason + ")", "unsupported_operation");
+  };
+  if (tool.name === "filesystem") {
+    // Presence, not truthiness: writing an empty string is still a mutation.
+    return Object.hasOwn(input, "content") ? write(["fs:write"]) : read(["fs:read"]);
+  }
+  if (tool.name === "github-api") {
+    const method = input.method;
+    const path = input.path as string;
+    if (!path.startsWith("/") || path.startsWith("//") || /[\\\x00-\x20#]/.test(path)) {
+      return unsupported("expected an API-relative path");
+    }
+    const repo = "/repos/[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*";
+    const issues = repo + "/issues";
+    const number = "[1-9][0-9]*";
+    if (method === "GET" || method === "HEAD") {
+      if (Object.hasOwn(input, "body")) return unsupported("read methods cannot have a body");
+      const pathname = path.split("?", 1)[0];
+      // Do not canonicalize unknown paths into permission classes. Only
+      // known API-relative routes with unambiguous segments may proceed.
+      if (pathname.split("/").some((segment, index) => index > 0 &&
+        (segment === "" || segment === "." || segment === ".." || !/^[A-Za-z0-9_.@-]+$/.test(segment)))) {
+        return unsupported("ambiguous GitHub read path");
+      }
+      if (new RegExp("^" + issues + "(?:/" + number + "(?:/comments)?|/comments/" + number + ")?$").test(pathname)) {
+        return read(["repo:read", "issues:read"]);
+      }
+      const repositoryReads = [
+        "",
+        "/pulls(?:/" + number + "(?:/files|/comments|/reviews|/commits)?|/comments/" + number + ")?",
+        "/commits(?:/[A-Za-z0-9_.@-]+(?:/check-runs|/status|/statuses)?)?",
+        "/branches(?:/[A-Za-z0-9_.@-]+)?",
+        "/contents(?:/[A-Za-z0-9_.@-]+)*",
+        "/git/(?:trees|blobs)/[A-Fa-f0-9]{40,64}",
+      ];
+      if (repositoryReads.some(route => new RegExp("^" + repo + route + "$").test(pathname))) {
+        return read(["repo:read"]);
+      }
+      return unsupported("unclassified GitHub read");
+    }
+    // No generic mutation through GraphQL, refs, merge, deployments, labels,
+    // or arbitrary REST endpoints. Only explicitly contracted issue/comment
+    // creation and comment edits. The actual adapter must also scope the repo.
+    const createIssue = method === "POST" && new RegExp("^" + issues + "$").test(path);
+    const addComment = method === "POST" && new RegExp("^" + issues + "/" + number + "/comments$").test(path);
+    const editComment = method === "PATCH" && new RegExp("^" + issues + "/comments/" + number + "$").test(path);
+    if (!createIssue && !addComment && !editComment) return unsupported("unclassified GitHub mutation");
+    const body = input.body;
+    const permittedKeys = createIssue ? ["title", "body"] : ["body"];
+    if (!isRecord(body) || Reflect.ownKeys(body).some(key => {
+      if (typeof key !== "string" || !permittedKeys.includes(key)) return true;
+      const descriptor = Object.getOwnPropertyDescriptor(body, key);
+      return !descriptor || !("value" in descriptor) || typeof descriptor.value !== "string";
+    })) return unsupported("invalid issue/comment body or additional mutation fields");
+    const requiredKey = createIssue ? "title" : "body";
+    if (!Object.hasOwn(body, requiredKey) || typeof body[requiredKey] !== "string" || !(body[requiredKey] as string).trim()) {
+      return unsupported("missing issue/comment text");
+    }
+    return write(["issues:write"]);
+  }
+  if (tool.name === "git") {
+    // Raw git is conservatively write-capable (flags, configuration, hooks).
+    // Only local workflow commands may reach the broker. Remote commands and
+    // aliases need their own trusted adapter/tool; this is not a git sandbox.
+    const localCommands = ["status", "log", "diff", "show", "rev-parse", "ls-files", "add", "commit", "branch", "switch", "checkout", "restore"];
+    if (typeof input.command !== "string" || !localCommands.includes(input.command)) {
+      return unsupported("not a declared local git command");
+    }
+    return write(["repo:write"]);
+  }
+  return { permissions: tool.permissions, mutation_level: tool.mutation_level };
+}
+
+function assertOperationPermission(packet: CapabilityPacket, tool: ToolDefinition, operation: ToolOperation): string {
+  if (packet.mutation_policy === "read-only" && operation.mutation_level === "write") {
+    throw new ToolEnforcementError(
+      'read-only role "' + packet.role + '" lacks permission for write operation on "' + tool.name + '"',
+      "read_only_violation"
+    );
+  }
+  const permitted = operation.permissions.filter(permission => packet.permissions.includes(permission));
+  if (!permitted.length) {
+    throw new ToolEnforcementError(
+      'Execution rejected: tool "' + tool.name + '" requires operation permission(s) [' + operation.permissions.join(", ") + '] absent from the capability packet',
+      "permission_absent"
+    );
+  }
+  return permitted.join(",");
+}
+
 /**
- * Emit an evidence record for a tool call.
+ * Emit an authorization evidence record (no observed tool effects).
  * Always produces an evidence record — even for denied calls.
  */
 export function emitToolCallEvidence(
@@ -492,7 +599,7 @@ export function emitToolCallEvidence(
   toolName: string,
   permission: string,
   resultState: "allowed" | "denied",
-  artifact: string | null,
+  phase: ToolCallEvidence["phase"],
   timestamp: string = new Date().toISOString()
 ): ToolCallEvidence {
   return {
@@ -501,7 +608,8 @@ export function emitToolCallEvidence(
     permission,
     timestamp,
     result_state: resultState,
-    artifact,
+    phase,
+    artifact: null,
   };
 }
 
@@ -537,7 +645,7 @@ export function checkDispatchTool(
         toolName,
         toolDef.permissions.join(","),
         "allowed",
-        `dispatch:${taskId}/${toolName}`,
+        "dispatch",
         timestamp
       ),
     };
@@ -555,7 +663,7 @@ export function checkDispatchTool(
         toolName,
         "none",
         "denied",
-        null,
+        "dispatch",
         timestamp
       ),
     };
@@ -563,7 +671,7 @@ export function checkDispatchTool(
 }
 
 /**
- * Execution-time enforcement: checks that a tool call may execute
+ * Authorization check: checks whether a tool call may execute
  * given the capability packet.
  * Combines permission check, read-only enforcement, and input validation.
  * Always emits an evidence record (allowed or denied).
@@ -574,7 +682,7 @@ export function checkDispatchTool(
  * @param timestamp Optional timestamp for deterministic tests.
  * @returns A ToolCallResult with the decision, reason, and evidence.
  */
-export function executeToolCall(
+export function authorizeToolCall(
   packet: CapabilityPacket,
   toolName: string,
   input: unknown,
@@ -596,7 +704,7 @@ export function executeToolCall(
       toolName,
       permission,
       "denied",
-      null,
+      "authorization",
       timestamp
     ),
   });
@@ -627,36 +735,30 @@ export function executeToolCall(
     );
   }
 
-  const permStr = toolDef.permissions.join(",");
-
-  // Input validation
+  let permStr: string;
   try {
     validateToolInput(toolName, input);
+    const operation = resolveOperation(toolDef, input as Record<string, unknown>);
+    permStr = assertOperationPermission(packet, toolDef, operation);
   } catch (err) {
     return denied(
-      permStr,
-      err instanceof ToolEnforcementError
-        ? err.message
-        : `Unexpected error: ${String(err)}`
+      "none",
+      err instanceof ToolEnforcementError ? err.message : "Unexpected error: " + String(err)
     );
   }
 
-  // Allowed — emit evidence with artifact reference
+  // Allowed means only that authorization passed, never that the tool ran.
   return {
     task_id: packet.task_id,
     tool_name: toolName,
     permission: permStr,
     timestamp,
     result_state: "allowed",
-    reason: `Tool "${toolName}" executed successfully for role "${packet.role}"`,
-    artifact: `artifact:${packet.task_id}/${toolName}`,
-    evidence: emitToolCallEvidence(
-      packet.task_id,
-      toolName,
-      permStr,
-      "allowed",
-      `artifact:${packet.task_id}/${toolName}`,
-      timestamp
-    ),
+    reason: 'Tool "' + toolName + '" authorized for role "' + packet.role + '"; no execution performed',
+    artifact: null,
+    evidence: emitToolCallEvidence(packet.task_id, toolName, permStr, "allowed", "authorization", timestamp),
   };
 }
+
+/** @deprecated Use authorizeToolCall; this compatibility alias never executes tools. */
+export const executeToolCall = authorizeToolCall;
