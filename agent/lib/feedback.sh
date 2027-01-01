@@ -1,17 +1,34 @@
 # The broker calls this before attempting a merge. A later redispatch must
 # never replace the originating issue with a PR task.
 record_feedback_origin() {
-  local number="${PR_URL##*/}" key file
+  local number="${PR_URL##*/}" key file bucket="${ARTIFACTS_BUCKET}" enrolled=0
   [[ "$number" =~ ^[1-9][0-9]*$ ]] || return 1
   key="feedback-origins/$REPO_SLUG/$number.json"
+  node "$(dirname "${BASH_SOURCE[0]}")/merge-gate.cjs" enrolled "$REPO_SLUG" || enrolled=$?
+  if [ "$enrolled" -eq 0 ]; then
+    bucket="${WORKFLOW_ORIGINS_BUCKET:-}"
+    [ -n "$bucket" ] || return 1
+    # Only the broker that actually created a new issue PR may establish an
+    # enrolled source. A redispatch or pre-enrollment PR must never recreate
+    # a missing origin from an edited body; it remains manual.
+    if [ "${TASK_MODE}" != issue ] || [ "${NEW_PR_CREATED:-false}" != true ]; then
+      aws s3 cp "s3://$bucket/$key" - 2>/dev/null |
+        jq -e --arg repo "$REPO_SLUG" --argjson pr "$number" '
+          .repo_slug == $repo and .pr_number == $pr and .source_version == 1' >/dev/null
+      return
+    fi
+  elif [ "$enrolled" -ne 1 ]; then
+    return 1
+  fi
   file=$(mktemp) || return 1
-  jq -n --arg repo "$REPO_SLUG" --arg id "$TASK_ID" --arg mode "$TASK_MODE" \
-    --argjson number "$number" \
-    '{repo_slug:$repo, task_id:$id, task_mode:$mode, pr_number:$number}' > "$file"
-  if ! aws s3api put-object --bucket "$ARTIFACTS_BUCKET" --key "$key" --body "$file" \
+  if ! printf '%s' "$TASK_PAYLOAD" | node "$(dirname "${BASH_SOURCE[0]}")/merge-gate.cjs" origin "$number" >"$file"; then
+    rm -f "$file"
+    return 1
+  fi
+  if ! aws s3api put-object --bucket "$bucket" --key "$key" --body "$file" \
         --content-type application/json --if-none-match '*' >/dev/null 2>&1; then
     rm -f "$file"
-    aws s3 cp "s3://$ARTIFACTS_BUCKET/$key" - 2>/dev/null |
+    aws s3 cp "s3://$bucket/$key" - 2>/dev/null |
       jq -e --arg repo "$REPO_SLUG" --argjson pr "$number" \
         '.repo_slug == $repo and .pr_number == $pr and (.task_id | type == "string")' >/dev/null
     return

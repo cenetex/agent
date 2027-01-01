@@ -20,9 +20,9 @@ async function read<T>(s3: S3Client, Bucket: string, Key: string) {
 // Publication precedes on_exit. The immutable task payload already exists even
 // when a close webhook races the worker's final metadata write.
 export async function lookupFeedbackTask(
-  s3: S3Client, bucket: string, repo: string, pr: number,
+  s3: S3Client, bucket: string, repo: string, pr: number, originBucket: string = bucket,
 ): Promise<TaskPayload | null> {
-  const origin = (await read<Origin>(s3, bucket, `feedback-origins/${repo}/${pr}.json`))?.data;
+  const origin = (await read<Origin>(s3, originBucket, `feedback-origins/${repo}/${pr}.json`))?.data;
   if (!origin || origin.repo_slug !== repo || origin.pr_number !== pr ||
       !/^[a-zA-Z0-9_-]+$/.test(origin.task_id) ||
       !["issue", "pull_request"].includes(origin.task_mode)) return null;

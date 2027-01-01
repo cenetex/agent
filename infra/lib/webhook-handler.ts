@@ -1,3 +1,4 @@
+import { isGovernedRepo } from "../../agent/lib/merge-gate.cjs";
 import { lookupFeedbackTask, saveFeedback } from "./feedback";
 import { createHmac } from "crypto";
 import {
@@ -355,94 +356,6 @@ async function getRepoModelConfig(
 
 function getDefaultModel(taskMode: "issue" | "pull_request" | "planning" | "diagnostic"): string {
   return DEFAULT_CODEX_MODEL;
-}
-
-async function mergePullRequest(
-  repoOwner: string,
-  repoName: string,
-  prNumber: number,
-  token: string,
-  holdPeriodMinutes: number
-): Promise<boolean> {
-  try {
-    // First check if PR is still open and approved
-    const prResponse = await githubRequest(
-      `/repos/${repoOwner}/${repoName}/pulls/${prNumber}`,
-      token,
-      { method: "GET" },
-      [200]
-    );
-
-    const prData = await prResponse.json() as any;
-
-    if (prData.state !== "open") {
-      console.log(`PR ${prNumber} is not open (state: ${prData.state})`);
-      return false;
-    }
-
-    // Check if it still has the approved label
-    const hasApprovedLabel = prData.labels.some((label: any) => label.name === REVIEW_APPROVED_LABEL);
-    if (!hasApprovedLabel) {
-      console.log(`PR ${prNumber} no longer has the ${REVIEW_APPROVED_LABEL} label`);
-      return false;
-    }
-
-    // Check if there's a pause-agent label
-    const hasPauseLabel = prData.labels.some((label: any) => label.name === "pause-agent");
-    if (hasPauseLabel) {
-      console.log(`PR ${prNumber} has pause-agent label, skipping merge`);
-      return false;
-    }
-
-    console.log(`Attempting to merge PR ${prNumber}`);
-
-    // Attempt the merge
-    await githubRequest(
-      `/repos/${repoOwner}/${repoName}/pulls/${prNumber}/merge`,
-      token,
-      {
-        method: "PUT",
-        body: JSON.stringify({
-          commit_title: `Merge pull request #${prNumber} from ${prData.head.ref}`,
-          commit_message: `Automatically merged by review agent after ${holdPeriodMinutes}-minute hold period.`,
-          merge_method: "merge"
-        }),
-      },
-      [200]
-    );
-
-    // Add a comment about the auto-merge
-    await addIssueComment(
-      repoOwner,
-      repoName,
-      prNumber,
-      token,
-      `🤖 **Automatically merged** after ${holdPeriodMinutes}-minute hold period.
-
-This PR was approved by the automated review agent and no human intervention occurred during the hold period.`
-    );
-
-    console.log(`Successfully merged PR ${prNumber}`);
-    return true;
-
-  } catch (error) {
-    console.error(`Failed to merge PR ${prNumber}:`, error);
-
-    // Add a comment about the merge failure
-    await addIssueComment(
-      repoOwner,
-      repoName,
-      prNumber,
-      token,
-      `❌ **Auto-merge failed**
-
-The automated merge failed after the ${holdPeriodMinutes}-minute hold period. Manual intervention required.
-
-Error: ${error instanceof Error ? error.message : 'Unknown error'}`
-    );
-
-    return false;
-  }
 }
 
 async function scheduleAutoMerge(
@@ -3287,7 +3200,7 @@ export async function handler(event: {
       );
 
       // Look up if this PR was created by an agent task
-      const taskMetadata = await lookupFeedbackTask(s3, ARTIFACTS_BUCKET, repoSlug, prNumber);
+      const taskMetadata = await lookupFeedbackTask(s3, ARTIFACTS_BUCKET, repoSlug, prNumber, isGovernedRepo(repoSlug) ? process.env.WORKFLOW_ORIGINS_BUCKET ?? ARTIFACTS_BUCKET : ARTIFACTS_BUCKET);
 
       if (taskMetadata) {
         console.log(`PR #${prNumber} was created by agent task ${taskMetadata.task_id}, recording feedback and creating follow-up issue`);
@@ -3363,7 +3276,7 @@ export async function handler(event: {
       const githubToken = await getInstallationToken(repoOwner, repoName, appConfig);
 
       // Look up if this PR was created by an agent task
-      const taskMetadata = await lookupFeedbackTask(s3, ARTIFACTS_BUCKET, repoSlug, prNumber);
+      const taskMetadata = await lookupFeedbackTask(s3, ARTIFACTS_BUCKET, repoSlug, prNumber, isGovernedRepo(repoSlug) ? process.env.WORKFLOW_ORIGINS_BUCKET ?? ARTIFACTS_BUCKET : ARTIFACTS_BUCKET);
 
       if (taskMetadata) {
         console.log(`PR #${prNumber} was created by agent task ${taskMetadata.task_id}, recording as failed example`);
@@ -4009,7 +3922,7 @@ The agent will automatically dispatch this task when capacity becomes available.
   const issueMetadata: IssueMetadata = {
     number: issueNumber,
     title: isPR ? prData.title : issueData.title,
-    body: isPR ? prData.body : issueData.body,
+    body: (isPR ? prData.body : issueData.body) ?? "",
     labels,
     head_ref: isPR ? prData.head.ref : undefined,
     base_ref: isPR ? prData.base.ref : undefined,
@@ -4210,6 +4123,7 @@ Add the \`agent\` label again after purchasing credits. Credits can be purchased
       TASK_PAYLOAD_S3_KEY: payloadS3Key,
       TASK_PAYLOAD: JSON.stringify(taskPayload),
       GITHUB_TOKEN: githubToken,
+      GITHUB_PUBLISHER_APP_ID: appId,
       OPENROUTER_API_KEY: openrouterKey,
       ARTIFACTS_BUCKET,
       ARTIFACT_PREFIX: taskMetadata.artifact_prefix,

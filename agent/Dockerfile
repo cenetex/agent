@@ -50,6 +50,7 @@ WORKDIR /work
 # Copy shared libraries
 COPY lib/common.sh /lib/common.sh
 COPY lib/checks.mjs /lib/checks.mjs
+COPY lib/merge-gate.cjs /lib/merge-gate.cjs
 COPY lib/feedback.sh /lib/feedback.sh
 COPY lib/orchestrate-lint.sh /lib/orchestrate-lint.sh
 COPY lib/lint-loop.sh /lib/lint-loop.sh

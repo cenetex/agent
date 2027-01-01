@@ -32,6 +32,11 @@ export class GitHubAgentStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
     super(scope, id, props);
 
+    // Enrollment is opt-in after provisioning via trusted CDK configuration,
+    // never a candidate branch/task-supplied setting. Image-only releases
+    // cannot activate the pilot before the durable bucket/IAM are ready.
+    const workflowRepos = String(this.node.tryGetContext("ratiWorkflowRepos") ?? "");
+
     // -------------------------------------------------------
     // ECR Repositories
     // -------------------------------------------------------
@@ -170,6 +175,30 @@ export class GitHubAgentStack extends cdk.Stack {
       versioned: false,
     });
 
+    // Durable minimal source association; task payloads stay under the original
+    // 30-day artifact lifecycle. Only the broker may conditionally create an
+    // origin, and merge reviewers/maintenance get read-only access.
+    const workflowOriginBucket = new s3.Bucket(this, "WorkflowOriginBucket", {
+      removalPolicy: cdk.RemovalPolicy.RETAIN,
+      blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+      enforceSSL: true,
+      versioned: true,
+      lifecycleRules: [{ abortIncompleteMultipartUploadAfter: cdk.Duration.days(1) }],
+    });
+    workflowOriginBucket.addToResourcePolicy(new iam.PolicyStatement({
+      effect: iam.Effect.DENY,
+      principals: [new iam.AnyPrincipal()],
+      actions: ["s3:PutObject"],
+      resources: [workflowOriginBucket.arnForObjects("feedback-origins/*")],
+      conditions: { StringNotEquals: { "s3:if-none-match": "*" } },
+    }));
+    workflowOriginBucket.addToResourcePolicy(new iam.PolicyStatement({
+      effect: iam.Effect.DENY,
+      principals: [new iam.AnyPrincipal()],
+      actions: ["s3:DeleteObject", "s3:DeleteObjectVersion"],
+      resources: [workflowOriginBucket.arnForObjects("feedback-origins/*")],
+    }));
+
     // -------------------------------------------------------
     // ECS Cluster
     // -------------------------------------------------------
@@ -201,6 +230,10 @@ export class GitHubAgentStack extends cdk.Stack {
 
     // Grant S3 permissions for artifacts
     artifactsBucket.grantReadWrite(taskRole);
+    taskRole.addToPolicy(new iam.PolicyStatement({
+      actions: ["s3:GetObject", "s3:PutObject"],
+      resources: [workflowOriginBucket.arnForObjects("feedback-origins/*")],
+    }));
 
     const taskDefinition = new ecs.FargateTaskDefinition(this, "AgentTask", {
       memoryLimitMiB: 2048,
@@ -217,6 +250,8 @@ export class GitHubAgentStack extends cdk.Stack {
         logRetention: logs.RetentionDays.TWO_WEEKS,
       }),
       environment: {
+        WORKFLOW_ORIGINS_BUCKET: workflowOriginBucket.bucketName,
+        RATI_WORKFLOW_ENFORCED_REPOS: workflowRepos,
         AGENT_EXECUTOR: "codex",
         AGENT_EXECUTOR_PATH: "/usr/local/bin/agent-executor",
       },
@@ -398,6 +433,8 @@ export class GitHubAgentStack extends cdk.Stack {
         SUBNETS: agentSubnetIds,
         SECURITY_GROUP: taskSecurityGroup.securityGroupId,
         TASK_ASSIGN_PUBLIC_IP: taskAssignPublicIp,
+        WORKFLOW_ORIGINS_BUCKET: workflowOriginBucket.bucketName,
+        RATI_WORKFLOW_ENFORCED_REPOS: workflowRepos,
         WEBHOOK_SECRET_PARAM: PARAM_WEBHOOK_SECRET,
         GITHUB_APP_ID_PARAM: PARAM_GITHUB_APP_ID,
         GITHUB_APP_PRIVATE_KEY_PARAM: PARAM_GITHUB_APP_PRIVATE_KEY,
@@ -445,6 +482,7 @@ export class GitHubAgentStack extends cdk.Stack {
 
     // Grant S3 permissions for task metadata
     artifactsBucket.grantReadWrite(webhookHandler);
+    workflowOriginBucket.grantRead(webhookHandler, "feedback-origins/*");
 
     // -------------------------------------------------------
     // Lambda — Stripe Webhook Handler
@@ -639,6 +677,8 @@ export class GitHubAgentStack extends cdk.Stack {
         GITHUB_APP_ID_PARAM: PARAM_GITHUB_APP_ID,
         GITHUB_APP_PRIVATE_KEY_PARAM: PARAM_GITHUB_APP_PRIVATE_KEY,
         MONITORED_REPOS,
+        WORKFLOW_ORIGINS_BUCKET: workflowOriginBucket.bucketName,
+        RATI_WORKFLOW_ENFORCED_REPOS: workflowRepos,
         MERGE_TRIAGE_AUTO_MERGE: "false",
         MERGE_TRIAGE_MAX_MERGES_PER_RUN: "1",
       },
@@ -652,6 +692,7 @@ export class GitHubAgentStack extends cdk.Stack {
     );
 
     artifactsBucket.grantReadWrite(mergeTriageHandler);
+    workflowOriginBucket.grantRead(mergeTriageHandler, "feedback-origins/*");
 
     // -------------------------------------------------------
     // EventBridge rule to trigger merge triage
@@ -1158,6 +1199,8 @@ export class GitHubAgentStack extends cdk.Stack {
         ARTIFACTS_BUCKET: artifactsBucket.bucketName,
         GITHUB_APP_ID_PARAM: PARAM_GITHUB_APP_ID,
         GITHUB_APP_PRIVATE_KEY_PARAM: PARAM_GITHUB_APP_PRIVATE_KEY,
+        WORKFLOW_ORIGINS_BUCKET: workflowOriginBucket.bucketName,
+        RATI_WORKFLOW_ENFORCED_REPOS: workflowRepos,
         UNBLOCKER_HOLD_MINUTES: "10",
       },
     });
@@ -1177,6 +1220,13 @@ export class GitHubAgentStack extends cdk.Stack {
         ],
       })
     );
+
+    // Merge authorization reads only the broker's immutable source origin;
+    // the dispatcher cannot write that record or read full task payloads.
+    dispatcherFunction.addToRolePolicy(new iam.PolicyStatement({
+      actions: ["s3:GetObject"],
+      resources: [workflowOriginBucket.arnForObjects("feedback-origins/*")],
+    }));
 
     dispatcherFunction.addToRolePolicy(
       new iam.PolicyStatement({
