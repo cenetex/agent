@@ -33,8 +33,8 @@ export class GitHubAgentStack extends cdk.Stack {
     super(scope, id, props);
 
     // Enrollment is opt-in after provisioning via trusted CDK configuration,
-    // never a candidate branch/task-supplied setting. Image-only releases
-    // cannot activate the pilot before the durable bucket/IAM are ready.
+    // never a candidate branch/task-supplied setting. The automatic main
+    // release performs CDK deployment, but default enrollment remains empty.
     const workflowRepos = String(this.node.tryGetContext("ratiWorkflowRepos") ?? "");
 
     // -------------------------------------------------------

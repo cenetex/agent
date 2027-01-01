@@ -135,7 +135,7 @@ async function strictReceiptRule(read, root, rules, policy) {
 }
 
 function originRecord(task, prNumber) {
-  if (!task || !/^[\w.-]+\/[\w.-]+$/.test(task.repo_slug) || !/^[a-zA-Z0-9_-]+$/.test(task.task_id) || !['issue', 'pull_request'].includes(task.task_mode) || !Number.isSafeInteger(prNumber) || prNumber <= 0 || !Number.isSafeInteger(task.issue_metadata?.number) || !(task.issue_metadata?.body === null || typeof task.issue_metadata?.body === 'string')) throw new Error('Invalid broker task origin');
+  if (!task || !/^[\w.-]+\/[\w.-]+$/.test(task.repo_slug) || !/^[a-zA-Z0-9_-]+$/.test(task.task_id) || !['issue', 'pull_request'].includes(task.task_mode) || !Number.isSafeInteger(prNumber) || prNumber <= 0 || !Number.isSafeInteger(task.issue_metadata?.number) || typeof task.issue_metadata?.title !== 'string' || !(task.issue_metadata?.body === null || typeof task.issue_metadata?.body === 'string')) throw new Error('Invalid broker task origin');
   const source = { ...task.issue_metadata, body: task.issue_metadata.body ?? '' };
   if (task.task_mode === 'pull_request' && source.number !== prNumber) throw new Error('PR task origin mismatch');
   return {
@@ -143,16 +143,16 @@ function originRecord(task, prNumber) {
     source_version: 1, source_number: source.number,
     source_issue_numbers: task.task_mode === 'issue' ? [source.number] : linkedIssues(source.body),
     source_has_checklist: checklist(source.body).length > 0 || (task.task_mode === 'pull_request' && linkedIssues(source.body).length > 0),
-    source_body_digest: hash(source.body),
+    source_body_digest: hash(source.body), source_title_digest: hash(source.title),
   };
 }
 
 async function evaluateMergeGate(input, read) {
   try {
-    const { repo, prNumber, expectedHead, issueNumber, workerReport, publisherAppId, origin } = input;
+    const { repo, prNumber, expectedHead, issueNumber, workerReport, publisherAppId, origin, publicationLane } = input;
     if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !Number.isSafeInteger(prNumber) || prNumber <= 0 || !sha(expectedHead)) return deny('Missing exact tested PR head');
     const governed = enrollment(input.enforcedRepos).has(repo.toLowerCase());
-    if (governed && (!origin || origin.repo_slug !== repo || origin.pr_number !== prNumber || !/^[a-zA-Z0-9_-]+$/.test(origin.task_id ?? '') || origin.source_version !== 1 || !['issue','pull_request'].includes(origin.task_mode) || !Number.isSafeInteger(origin.source_number) || origin.source_number <= 0 || !Array.isArray(origin.source_issue_numbers) || origin.source_issue_numbers.length > 100 || origin.source_issue_numbers.some(number => !Number.isSafeInteger(number) || number <= 0) || typeof origin.source_has_checklist !== 'boolean' || !/^[a-f0-9]{64}$/.test(origin.source_body_digest ?? '') || (origin.task_mode === 'issue' && !origin.source_issue_numbers.includes(origin.source_number)) || (origin.task_mode === 'pull_request' && origin.source_number !== prNumber))) return deny('Authenticated immutable task origin unavailable; leave PR open for manual review');
+    if (governed && (!origin || origin.repo_slug !== repo || origin.pr_number !== prNumber || !/^[a-zA-Z0-9_-]+$/.test(origin.task_id ?? '') || origin.source_version !== 1 || !['issue','pull_request'].includes(origin.task_mode) || !Number.isSafeInteger(origin.source_number) || origin.source_number <= 0 || !Array.isArray(origin.source_issue_numbers) || origin.source_issue_numbers.length > 100 || origin.source_issue_numbers.some(number => !Number.isSafeInteger(number) || number <= 0) || typeof origin.source_has_checklist !== 'boolean' || (!/^[a-f0-9]{64}$/.test(origin.source_body_digest ?? '') || !/^[a-f0-9]{64}$/.test(origin.source_title_digest ?? '')) || (origin.task_mode === 'issue' && !origin.source_issue_numbers.includes(origin.source_number)) || (origin.task_mode === 'pull_request' && origin.source_number !== prNumber))) return deny('Authenticated immutable task origin unavailable; leave PR open for manual review');
     if (governed && issueNumber !== undefined && issueNumber !== null && !origin.source_issue_numbers.includes(issueNumber)) return deny('Task source does not match immutable origin');
     const root = `/repos/${repo}`;
     const pull = await read(`${root}/pulls/${prNumber}`);
@@ -169,15 +169,16 @@ async function evaluateMergeGate(input, read) {
       ({ policy, digest: policyDigest } = await readPolicy(read, root, base));
       if (!policy) return deny(`Enrolled repository has no workflow publication policy at the reviewed base; configure ${POLICY_PATH} or leave PR open for manual review`);
       const ids = new Set([...origin.source_issue_numbers, ...linkedIssues(pull.body)]);
-      sources = [{ number: prNumber, body: pull.body ?? '' }];
+      if (typeof pull.title !== 'string') return deny('PR source title unavailable');
+      sources = [{ number: prNumber, title: pull.title, body: pull.body ?? '' }];
       for (const number of [...ids].sort((a,b) => a-b)) {
         if (!Number.isSafeInteger(number) || number <= 0 || number === prNumber) return deny('Invalid linked source issue');
         const issue = await read(`${root}/issues/${number}`);
-        if (issue.number !== number || issue.pull_request || !('body' in issue)) return deny('Linked source issue cannot be verified');
-        sources.push({ number, body: issue.body ?? '' });
+        if (issue.number !== number || issue.pull_request || typeof issue.title !== 'string' || !('body' in issue)) return deny('Linked source issue cannot be verified');
+        sources.push({ number, title: issue.title, body: issue.body ?? '' });
       }
       const original = sources.find(source => source.number === origin.source_number);
-      if (!original || hash(original.body) !== origin.source_body_digest) return deny('Source changed since authenticated dispatch; preserve origin and obtain fresh reviewed integration');
+      if (!original || hash(original.body) !== origin.source_body_digest || hash(original.title) !== origin.source_title_digest) return deny('Source changed since authenticated dispatch; preserve origin and obtain fresh reviewed integration');
       const criteria = sources.flatMap(source => checklist(source.body).map(text => ({ source: source.number, text })));
       sourceDigest = jsonHash({ origin, sources });
       criteriaDigest = jsonHash(criteria);
@@ -204,10 +205,10 @@ async function evaluateMergeGate(input, read) {
     // there is no atomic compare for policy/source via the REST merge API.
     const last = await read(`${root}/pulls/${prNumber}`);
     const lastBranch = await read(`${root}/branches/${encodeURIComponent(baseRef)}`);
-    if (last.state !== 'open' || last.draft !== false || last.head?.sha !== expectedHead || last.base?.sha !== base || last.base?.ref !== baseRef || lastBranch.commit?.sha !== base || jsonHash(last.body ?? '') !== jsonHash(pull.body ?? '') || lastBranch.protected !== branch.protected || !Array.isArray(last.labels) || last.labels.some(label => ['pause-agent','status:blocked'].includes(label.name))) return deny('Publication inputs changed; re-evaluate before merge');
+    if (last.state !== 'open' || last.draft !== false || last.head?.sha !== expectedHead || last.base?.sha !== base || last.base?.ref !== baseRef || lastBranch.commit?.sha !== base || jsonHash(last.body ?? '') !== jsonHash(pull.body ?? '') || (governed && last.title !== pull.title) || lastBranch.protected !== branch.protected || !Array.isArray(last.labels) || last.labels.some(label => ['pause-agent','status:blocked'].includes(label.name))) return deny('Publication inputs changed; re-evaluate before merge');
     for (const source of sources.slice(1)) {
       const latest = await read(`${root}/issues/${source.number}`);
-      if (latest.number !== source.number || latest.pull_request || jsonHash(latest.body ?? '') !== jsonHash(source.body)) return deny('Source issue changed; re-evaluate before merge');
+      if (latest.number !== source.number || latest.pull_request || latest.title !== source.title || jsonHash(latest.body ?? '') !== jsonHash(source.body)) return deny('Source issue changed; re-evaluate before merge');
     }
     if (branch.protected) {
       const latestRules = await paged(read, `${root}/rules/branches/${encodeURIComponent(baseRef)}`);
@@ -222,6 +223,7 @@ async function evaluateMergeGate(input, read) {
     // that such an evaluator is deployed. Ordinary explicit legacy CI has no
     // base-sensitive acceptance contract.
     if (requiresReceipt) return { allowed: false, receiptVerified: true, reason: 'Independent receipt verified; direct merge lacks atomic base/source binding. Use a native merge queue with merge-group acceptance or separate reviewed manual integration.', head: expectedHead, base, policyDigest, sourceDigest, criteriaDigest };
+    if (governed && publicationLane !== 'broker') return deny('Enrolled legacy merge requires the active broker lane with its worker veto; maintenance leaves the PR open for that lane or manual review');
     return { allowed: true, governed, reason: governed ? 'Explicit base legacy-ci policy and immutable origin with no acceptance checklist; exact-head CI verified' : 'Repository not enrolled in RATi Workflow; existing exact-head CI only', head: expectedHead, base, policyDigest, sourceDigest, criteriaDigest };
   } catch (error) {
     return deny(`Publication evidence unavailable: ${error instanceof Error ? error.message : String(error)}`);
@@ -257,7 +259,7 @@ if (require.main === module) {
   } else {
     let origin;
     try { origin = JSON.parse(fs.readFileSync(0, 'utf8')); } catch { /* Fail closed below. */ }
-    authorizeMerge({ repo, prNumber: Number(pr), expectedHead, issueNumber: issue ? Number(issue) : undefined, workerReport: worker === 'invalid' ? false : undefined, publisherAppId: Number(process.env.GITHUB_PUBLISHER_APP_ID), origin }, process.env.GH_TOKEN || process.env.GITHUB_TOKEN).then(result => {
+    authorizeMerge({ repo, prNumber: Number(pr), expectedHead, issueNumber: issue ? Number(issue) : undefined, workerReport: worker === 'invalid' ? false : undefined, publisherAppId: Number(process.env.GITHUB_PUBLISHER_APP_ID), origin, publicationLane: 'broker' }, process.env.GH_TOKEN || process.env.GITHUB_TOKEN).then(result => {
       console.log(JSON.stringify(result));
       process.exitCode = result.allowed ? 0 : 2;
     });

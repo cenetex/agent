@@ -466,7 +466,7 @@ async function mergePR(
     };
   }
   try {
-    const gate = await authorizeMerge({ repo: repoSlug, prNumber: number, expectedHead: headSha, publisherAppId, origin: await readMergeOrigin(s3, process.env.WORKFLOW_ORIGINS_BUCKET ?? "", repoSlug, number) }, token);
+    const gate = await authorizeMerge({ repo: repoSlug, prNumber: number, expectedHead: headSha, publisherAppId, publicationLane: "maintenance", origin: await readMergeOrigin(s3, process.env.WORKFLOW_ORIGINS_BUCKET ?? "", repoSlug, number) }, token);
     if (!gate.allowed || !headSha) throw new Error(`Publication blocked: ${gate.reason}`);
     const body: Record<string, string> = {
       commit_title: `Auto-merge (unblocker): #${number}`,

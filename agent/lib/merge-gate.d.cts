@@ -6,6 +6,7 @@ export interface MergeGateInput {
   workerReport?: boolean;
   publisherAppId?: number;
   origin?: unknown;
+  publicationLane?: "broker" | "maintenance";
 }
 export interface MergeGateResult {
   allowed: boolean;

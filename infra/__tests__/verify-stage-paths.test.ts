@@ -30,10 +30,10 @@ describe('harness verify stage — publish-then-clean queue paths (issue #640)',
       expect(common).toContain('find_pr_for_issue()');
     });
 
-    it('verify stage captures pushed head and CI conclusion from the PR', () => {
-      expect(entrypoint).toContain(
-        'PUSHED_HEAD_SHA="$(get_pr_head_sha "${PR_NUM}" "${REPO}")"'
-      );
+    it('verify stage retains the broker-published head and CI conclusion without silently adopting a newer remote head', () => {
+      expect(entrypoint).toContain('PUSHED_HEAD_SHA="$(git -C "${broker_repo}" rev-parse HEAD)"');
+      expect(entrypoint).toContain('[ "$(get_pr_head_sha "$pr_number" "$repo")" != "$PUSHED_HEAD_SHA" ]');
+      expect(entrypoint).not.toContain('PUSHED_HEAD_SHA="$(get_pr_head_sha "${PR_NUM}" "${REPO}")"');
       expect(entrypoint).toContain(
         'CI_CONCLUSION="$(get_pr_ci_conclusion "${PR_NUM}" "${REPO}" "${PUSHED_HEAD_SHA}")"'
       );

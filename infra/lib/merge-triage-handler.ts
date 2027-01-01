@@ -784,7 +784,7 @@ async function attemptMerge(
   item: MergePlanItem,
   publisherAppId: number
 ): Promise<{ merged: boolean; message: string }> {
-  const gate = await authorizeMerge({ repo, prNumber: item.candidate.number, expectedHead: item.candidate.headSha, publisherAppId, origin: await readMergeOrigin(s3, process.env.WORKFLOW_ORIGINS_BUCKET ?? "", repo, item.candidate.number) }, token);
+  const gate = await authorizeMerge({ repo, prNumber: item.candidate.number, expectedHead: item.candidate.headSha, publisherAppId, publicationLane: "maintenance", origin: await readMergeOrigin(s3, process.env.WORKFLOW_ORIGINS_BUCKET ?? "", repo, item.candidate.number) }, token);
   if (!gate.allowed) return { merged: false, message: `Publication blocked: ${gate.reason}` };
   const response = await githubRequest(
     `/repos/${repo}/pulls/${item.candidate.number}/merge`,

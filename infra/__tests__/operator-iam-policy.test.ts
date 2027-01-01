@@ -89,7 +89,7 @@ describe("operator IAM policy — stack.ts deny statement", () => {
 
   function extractDenyBlock(): string {
     const denyBlock = stackSource.match(
-      /effect:\s*iam\.Effect\.DENY[\s\S]*?\}\s*\)/
+      /diagnosticTaskRole\.addToPolicy\(\s*new iam\.PolicyStatement\(\{\s*effect:\s*iam\.Effect\.DENY[\s\S]*?\}\s*\)/
     );
     expect(denyBlock).toBeTruthy();
     return denyBlock![0];

@@ -8,11 +8,11 @@ const repo = 'owner/repo', prNumber = 37;
 const digest = value => createHash('sha256').update(value).digest('hex');
 const jsonHash = value => digest(JSON.stringify(value));
 const policy = { version: 1, mode: 'receipt-required', context: 'RATi Acceptance', app_id: 6789 };
-const issue = { number: 12, body: '## Acceptance\n- [ ] preserves saved games' };
+const issue = { number: 12, title: 'Source issue', body: '## Acceptance\n- [ ] preserves saved games' };
 const body = 'Fixes #12';
 const task = { repo_slug: repo, task_id: 'task_fixture', task_mode: 'issue', issue_metadata: issue };
 const origin = originRecord(task, prNumber);
-const input = { repo, prNumber, expectedHead: head, issueNumber: 12, publisherAppId: 3456, origin, enforcedRepos: [repo] };
+const input = { repo, prNumber, expectedHead: head, issueNumber: 12, publisherAppId: 3456, origin, enforcedRepos: [repo], publicationLane: 'broker' };
 const legacyOrigin = originRecord({ ...task, issue_metadata: { ...issue, body: 'No explicit checklist' } }, prNumber);
 const green = { name: 'CI', status: 'completed', conclusion: 'success', head_sha: head, app: { id: 15368 } };
 
@@ -21,14 +21,14 @@ function fixture(overrides = {}) {
   const bytes = Buffer.from(JSON.stringify(config.policy));
   const blob = createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
   const rules = config.rules ?? [{ type: 'required_status_checks', ruleset_id: 1, parameters: { strict_required_status_checks_policy: true, required_status_checks: [{ context: 'RATi Acceptance', integration_id: policy.app_id }] } }];
-  const record = { schema: 'rati.software.acceptance.v1', repo, pr: prNumber, head, base: config.base, baseRef: 'main', policyDigest: digest(bytes), sourceDigest: jsonHash({ origin, sources: [{ number: prNumber, body: config.body }, { number: 12, body: config.issue.body }] }), criteriaDigest: jsonHash(checklist(config.issue.body).map(text => ({ source: 12, text }))), outcome: 'pass', ...config.receipt };
+  const record = { schema: 'rati.software.acceptance.v1', repo, pr: prNumber, head, base: config.base, baseRef: 'main', policyDigest: digest(bytes), sourceDigest: jsonHash({ origin, sources: [{ number: prNumber, title: 'PR candidate', body: config.body }, { number: 12, title: config.issue.title, body: config.issue.body }] }), criteriaDigest: jsonHash(checklist(config.issue.body).map(text => ({ source: 12, text }))), outcome: 'pass', ...config.receipt };
   const acceptance = { name: policy.context, status: 'completed', conclusion: 'success', head_sha: head, app: { id: policy.app_id }, output: { summary: JSON.stringify(record) }, ...config.check };
   const calls = [];
   const read = async path => {
     calls.push(path);
     if (config.fail?.(path, calls)) throw new Error('forbidden');
     if (path.endsWith(`/pulls/${prNumber}`)) {
-      return { number: prNumber, state: 'open', draft: false, body: config.body, labels: [], head: { sha: head }, base: { sha: config.base, ref: 'main', repo: { full_name: repo } }, ...config.pull };
+      return { number: prNumber, state: 'open', draft: false, title: 'PR candidate', body: config.body, labels: [], head: { sha: head }, base: { sha: config.base, ref: 'main', repo: { full_name: repo } }, ...config.pull };
     }
     if (path.endsWith('/branches/main')) return { protected: config.protected, commit: { sha: config.changeBase && calls.filter(x => x.endsWith('/branches/main')).length === 2 ? nextBase : config.base } };
     if (path.includes('/git/commits/')) return { sha: config.base, tree: { sha: tree } };
@@ -132,5 +132,17 @@ test('source edit without checkboxes invalidates legacy dispatch', async () => {
 
 test('null source body normalizes and linked PR tasks retain a conservative receipt obligation', () => {
   assert.equal(originRecord({ ...task, issue_metadata: { ...issue, body: null } }, prNumber).source_body_digest, digest(''));
-  assert.equal(originRecord({ ...task, task_mode: 'pull_request', issue_metadata: { number: prNumber, body: 'Fixes #12' } }, prNumber).source_has_checklist, true);
+  assert.equal(originRecord({ ...task, task_mode: 'pull_request', issue_metadata: { number: prNumber, title: 'PR title', body: 'Fixes #12' } }, prNumber).source_has_checklist, true);
+});
+
+
+test('title-only source changes and alternate maintenance lane cannot bypass a governed legacy gate', async () => {
+  const legacy = { ...input, origin: legacyOrigin };
+  const config = { policy: { version: 1, mode: 'legacy-ci' }, protected: false, noReceipt: true, issue: { ...issue, body: 'No explicit checklist' } };
+  const titleChange = await evaluateMergeGate(legacy, fixture({ ...config, issue: { ...config.issue, title: 'Different title' } }).read);
+  assert.equal(titleChange.allowed, false);
+  assert.match(titleChange.reason, /Source changed/);
+  const maintenance = await evaluateMergeGate({ ...legacy, publicationLane: 'maintenance' }, fixture(config).read);
+  assert.equal(maintenance.allowed, false);
+  assert.match(maintenance.reason, /active broker lane/);
 });
