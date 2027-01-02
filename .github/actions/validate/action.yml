@@ -26,6 +26,7 @@ runs:
         npm test
         npx cdk synth --quiet --no-lookups
         node ../scripts/check-image-pair.mjs cdk.out/GitHubAgentStack.template.json
+        node ../scripts/check-workflow-origin.mjs cdk.out/GitHubAgentStack.template.json
 
     - name: Validate agent shell scripts
       shell: bash
@@ -38,7 +39,8 @@ runs:
         bash -n review-entrypoint.sh
         bash -n lib/common.sh
         bash -n lib/feedback.sh
-        node --test lib/checks.test.mjs ../scripts/feedback-metrics.test.mjs
+        node --test lib/checks.test.mjs lib/merge-gate.test.cjs ../scripts/feedback-metrics.test.mjs
+        bash lib/merge-gate-shell.test.sh
         bash -n lib/orchestrate-lint.sh
         bash -n lib/lint-loop.sh
 

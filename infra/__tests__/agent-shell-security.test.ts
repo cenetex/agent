@@ -83,6 +83,23 @@ describe('agent shell security contracts', () => {
     );
   });
 
+  it('routes each active merge endpoint through a fresh acceptance gate', () => {
+    const merge = taskEntrypoint.slice(taskEntrypoint.indexOf('merge_ready_pr()'), taskEntrypoint.indexOf('# is_main_also_broken'));
+    expect(merge.indexOf('node /lib/merge-gate.cjs')).toBeLessThan(merge.indexOf('gh api --method PUT'));
+    expect(merge.indexOf('while [')).toBeLessThan(merge.indexOf('node /lib/merge-gate.cjs'));
+    expect(taskEntrypoint.match(/merge_ready_pr "\$\{(?:ISSUE_NUMBER|PR_NUM)\}"/g)).toHaveLength(3);
+    const exit = taskEntrypoint.slice(taskEntrypoint.indexOf('on_exit()'), taskEntrypoint.indexOf('# --- CI polling helpers'));
+    expect(exit).not.toContain('check_acceptance_criteria');
+    const infra = resolve(__dirname, '../lib');
+    for (const file of ['merge-triage-handler.ts', 'unblocker/dispatcher.ts']) {
+      const source = readFileSync(resolve(infra, file), 'utf8');
+      expect(source.indexOf('await authorizeMerge(')).toBeLessThan(source.indexOf('/merge`,', source.indexOf('await authorizeMerge(')));
+      expect(source.match(/\/pulls\/[^\n]+\/merge`,/g)).toHaveLength(1);
+    }
+    const webhook = readFileSync(resolve(infra, 'webhook-handler.ts'), 'utf8');
+    expect(webhook).not.toMatch(/\/pulls\/[^\n]+\/merge`,/);
+  });
+
   it('never embeds an installation token in a git remote', () => {
     for (const source of [common, reviewEntrypoint, taskEntrypoint]) {
       expect(source).not.toContain('x-access-token:');

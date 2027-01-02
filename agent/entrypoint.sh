@@ -77,6 +77,7 @@ RUN_STATUS="failed"
 RUN_STARTED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
 AGENT_LOG="/tmp/agent-output.log"
 PUSHED_HEAD_SHA=""
+NEW_PR_CREATED="false"
 CI_CONCLUSION=""
 VERIFY_PR_URL=""
 SIGNAL_LABELS=(
@@ -372,46 +373,6 @@ on_exit() {
   fi
 
   if [ "${RUN_STATUS}" = "succeeded" ] && [ "${exit_code}" -eq 0 ]; then
-    # Check acceptance criteria before marking succeeded
-    CRITERIA_CHECK_FILE="/tmp/criteria-check.json"
-    CRITERIA_STATUS_COMMENT=""
-
-    if [ -f "$CRITERIA_CHECK_FILE" ]; then
-      echo "Checking acceptance criteria..."
-
-      if ! check_acceptance_criteria "$CRITERIA_CHECK_FILE"; then
-        # Unmet criteria found — switch to waiting status
-        echo "Unmet criteria detected — setting status to waiting"
-        set_signal_label "${SIGNAL_LABEL_WAITING}"
-        update_task_metadata "waiting" "" ""
-        upload_artifacts "$exit_code" ""
-
-        # Format criteria status for comment
-        CRITERIA_STATUS_COMMENT=$(format_criteria_status "$CRITERIA_CHECK_FILE")
-
-        local summary="⏸️ **Agent found unmet acceptance criteria**
-
-The agent has completed work, but some acceptance criteria from the issue were not addressed.
-
-Please review the criteria status below and either:
-1. Address the remaining criteria with the agent by re-labeling with \`${TRIGGER_LABEL}\`
-2. Update the acceptance criteria if they were incorrect
-
-**Task Details:**
-- Task ID: \`${TASK_ID}\`
-- Commit SHA: \`${RESOLVED_COMMIT_SHA}\`
-
-${CRITERIA_STATUS_COMMENT}
-
-[View artifacts](https://console.aws.amazon.com/s3/buckets/${ARTIFACTS_BUCKET}?prefix=${ARTIFACT_PREFIX}/)"
-
-        post_comment "${ISSUE_NUMBER}" "${REPO}" "$summary"
-
-        echo "=== Agent waiting (unmet criteria) ==="
-        exit 0
-      fi
-    fi
-
     set_signal_label "${SIGNAL_LABEL_SUCCEEDED}"
 
     # Find created PR URL if this was an issue and not already discovered
@@ -424,13 +385,6 @@ ${CRITERIA_STATUS_COMMENT}
     upload_artifacts "$exit_code" "$pr_url"
 
     local summary=$(create_completion_summary "succeeded" "$pr_url" "")
-
-    # Add criteria status to summary if available
-    if [ -n "$CRITERIA_STATUS_COMMENT" ]; then
-      summary="${summary}
-
-${CRITERIA_STATUS_COMMENT}"
-    fi
 
     post_comment "${ISSUE_NUMBER}" "${REPO}" "$summary"
 
@@ -719,7 +673,11 @@ poll_pr_checks() {
     sleep "$interval"
     elapsed=$((elapsed + interval))
 
-    PUSHED_HEAD_SHA="$(get_pr_head_sha "$pr_number" "$repo")"
+    if [ "$(get_pr_head_sha "$pr_number" "$repo")" != "$PUSHED_HEAD_SHA" ]; then
+      CI_CONCLUSION="unknown"
+      echo "Reviewed candidate changed; leaving PR open." >&2
+      return 4
+    fi
     CI_CONCLUSION="$(get_pr_ci_conclusion "$pr_number" "$repo" "$PUSHED_HEAD_SHA")"
     echo "[CI poll] ${elapsed}s: ${CI_CONCLUSION}"
     case "${CI_CONCLUSION}" in
@@ -746,7 +704,7 @@ poll_pr_checks() {
   return 3
 }
 
-# merge_ready_pr <pr_number> <repo>
+# merge_ready_pr <pr_number> <repo> <tested_sha>
 # Merges a green PR directly through GitHub. Repository rules remain the final
 # authority: if GitHub rejects the merge, the PR stays open and the task waits.
 merge_ready_pr() {
@@ -755,8 +713,15 @@ merge_ready_pr() {
   local attempt=1
   local max_attempts=6
   local tested_sha="${3:-}"
+  MERGE_BLOCK_REASON=""
   [[ "$tested_sha" =~ ^[0-9a-f]{40}$ ]] || return 1
   local response_file="/tmp/pr-merge-${pr_number}.json"
+  local source_issue=""
+  local worker=""
+  local gate_report
+  local origin
+  if [ "${IS_PR}" = "false" ]; then source_issue="${ISSUE_NUMBER}"; fi
+  if ! check_acceptance_criteria "/tmp/criteria-check.json" "${TASK_ID}"; then worker="invalid"; fi
   local error_file="/tmp/pr-merge-${pr_number}.err"
 
   if [ "${SELF_MERGE_ENABLED}" != "true" ]; then
@@ -766,6 +731,23 @@ merge_ready_pr() {
 
   while [ "${attempt}" -le "${max_attempts}" ]; do
     [ "$(get_pr_head_sha "$pr_number" "$repo")" = "$tested_sha" ] || return 1
+    # Re-read independently authenticated acceptance and destination for EVERY
+    # merge attempt. A worker self-report is a veto only, never an approval.
+    # Missing legacy origin is handled in the broker-owned enrollment gate;
+    # an enrolled target may not merge without it.
+    origin=""
+    if [ -n "${WORKFLOW_ORIGINS_BUCKET:-}" ]; then
+      origin="$(aws s3 cp "s3://${WORKFLOW_ORIGINS_BUCKET}/feedback-origins/${repo}/${pr_number}.json" - 2>/dev/null || true)"
+    fi
+    if ! gate_report="$(printf '%s' "$origin" | node /lib/merge-gate.cjs "$repo" "$pr_number" "$tested_sha" "$source_issue" "$worker")"; then
+      MERGE_BLOCK_REASON="$(jq -r '.reason // "Publication evidence unavailable"' <<<"$gate_report" 2>/dev/null || echo "Publication evidence unavailable")"
+      echo "Merge gate refused PR #${pr_number}: ${MERGE_BLOCK_REASON}" >&2
+      return 3
+    fi
+    if ! jq -e '.allowed == true' <<<"$gate_report" >/dev/null; then
+      MERGE_BLOCK_REASON="Publication evidence invalid"
+      return 3
+    fi
     echo "Merging green PR #${pr_number} (attempt ${attempt}/${max_attempts})..."
     if gh api --method PUT "repos/${repo}/pulls/${pr_number}/merge" \
       -f merge_method=squash -f sha="$tested_sha" >"${response_file}" 2>"${error_file}"; then
@@ -1402,6 +1384,7 @@ publish_worker_commit() {
   if [ "${worker_head}" = "${RESOLVED_COMMIT_SHA}" ]; then
     if [ "${IS_PR}" = "true" ]; then
       PR_URL="$(gh pr view "${ISSUE_NUMBER}" -R "${REPO}" --json url --jq '.url')"
+      PUSHED_HEAD_SHA="${RESOLVED_COMMIT_SHA}"
       return 2
     fi
     echo "ERROR: Worker produced no commit" >&2
@@ -1491,6 +1474,7 @@ publish_worker_commit() {
   git -C "${broker_repo}" -c core.hooksPath=/dev/null \
     -c credential.helper= -c credential.helper='!gh auth git-credential' \
     push "https://github.com/${REPO}.git" "HEAD:refs/heads/${target_branch}"
+  PUSHED_HEAD_SHA="$(git -C "${broker_repo}" rev-parse HEAD)"
 
   if [ "${IS_PR}" = "true" ]; then
     PR_URL="$(gh pr view "${ISSUE_NUMBER}" -R "${REPO}" --json url --jq '.url')"
@@ -1499,6 +1483,7 @@ publish_worker_commit() {
       echo "ERROR: Invalid requested base ref" >&2
       return 1
     fi
+    NEW_PR_CREATED="true"
     PR_URL="$(gh pr create -R "${REPO}" \
       --head "${target_branch}" \
       --base "${REQUESTED_REF}" \
@@ -1506,6 +1491,7 @@ publish_worker_commit() {
       --body "Fixes #${ISSUE_NUMBER}
 
 Automated implementation published by the trusted control-plane broker." 2>/tmp/pr-create-${ISSUE_NUMBER}.err)" || {
+      NEW_PR_CREATED="false"
       # gh pr create fails if a PR already exists for this branch (re-dispatch).
       # Look up the existing PR URL so the verify stage can proceed.
       local existing_pr_url
@@ -1626,7 +1612,10 @@ while [ -z "${RUN_STATUS}" ] && [ "${ATTEMPT}" -lt "${MAX_ATTEMPTS}" ]; do
   fi
 
   if [ "${TASK_MODE}" = "planning" ]; then
-    if publish_worker_message "/tmp/planning-result.json" "summary"; then
+    if ! check_acceptance_criteria "/tmp/criteria-check.json" "${TASK_ID}"; then
+      RUN_STATUS="waiting"
+      post_comment "${ISSUE_NUMBER}" "${REPO}" "Worker reported unmet or malformed planning criteria; revise before completion."
+    elif publish_worker_message "/tmp/planning-result.json" "summary"; then
       RUN_STATUS="succeeded"
     else
       echo "ERROR: Planning result artifact is invalid" >&2
@@ -1639,6 +1628,7 @@ while [ -z "${RUN_STATUS}" ] && [ "${ATTEMPT}" -lt "${MAX_ATTEMPTS}" ]; do
   publish_worker_commit || PUBLISH_RESULT=$?
   if [ "${PUBLISH_RESULT}" -eq 2 ] && [ "${IS_PR}" = "true" ]; then
     echo "Worker completed PR review without tree changes"
+    record_feedback_origin || echo "WARN: could not record original PR task" >&2
   elif [ "${PUBLISH_RESULT}" -ne 0 ]; then
     RUN_STATUS="failed"
     break
@@ -1716,7 +1706,7 @@ ${ERROR_MESSAGE}
           RUN_STATUS="succeeded"
         else
           RUN_STATUS="waiting"
-          merge_waiting_comment="Checks passed for PR #${ISSUE_NUMBER}, but GitHub did not accept the merge yet. The PR remains open; repository rules or mergeability may need attention."
+          merge_waiting_comment="Checks passed for PR #${ISSUE_NUMBER}, but publication was not authorized or GitHub rejected the merge. The PR remains open. ${MERGE_BLOCK_REASON:-Repository rules or mergeability may need attention.}"
           post_comment "${ISSUE_NUMBER}" "${REPO}" "$merge_waiting_comment"
         fi
         ;;
@@ -1759,7 +1749,6 @@ The issue has been left in a re-dispatchable state. Re-add the \`${TRIGGER_LABEL
     VERIFY_PR_URL="${PR_URL}"
     PR_NUM=$(echo "${PR_URL}" | grep -oE '[0-9]+$')
     if [ -n "$PR_NUM" ]; then
-      PUSHED_HEAD_SHA="$(get_pr_head_sha "${PR_NUM}" "${REPO}")"
       CI_CONCLUSION="$(get_pr_ci_conclusion "${PR_NUM}" "${REPO}" "${PUSHED_HEAD_SHA}")"
 
       case "${CI_CONCLUSION}" in
@@ -1770,7 +1759,7 @@ The issue has been left in a re-dispatchable state. Re-add the \`${TRIGGER_LABEL
             RUN_STATUS="succeeded"
           else
             RUN_STATUS="waiting"
-            merge_waiting_comment="Checks passed for PR #${PR_NUM}, but GitHub did not accept the merge yet. The PR remains open; repository rules or mergeability may need attention."
+            merge_waiting_comment="Checks passed for PR #${PR_NUM}, but publication was not authorized or GitHub rejected the merge. The PR remains open. ${MERGE_BLOCK_REASON:-Repository rules or mergeability may need attention.}"
             post_comment "${ISSUE_NUMBER}" "${REPO}" "$merge_waiting_comment"
           fi
           ;;
@@ -1808,7 +1797,6 @@ The pushed head is \`${PUSHED_HEAD_SHA:-unknown}\`. The issue stays \`agent:runn
           # visible checks the branch was still pushed, so this is not a
           # verify failure.
           RUN_STATUS="waiting"
-          PUSHED_HEAD_SHA="$(get_pr_head_sha "${PR_NUM}" "${REPO}")"
           CI_CONCLUSION="unknown"
           ci_unknown_comment="ℹ️ **No CI checks visible for PR #${PR_NUM}**
 
@@ -1828,7 +1816,6 @@ The pushed head is \`${PUSHED_HEAD_SHA:-unknown}\`. The agent could not verify a
     PR_URL="${VERIFY_PR_URL}"
     PR_NUM=$(echo "${VERIFY_PR_URL}" | grep -oE '[0-9]+$')
     if [ -n "$PR_NUM" ]; then
-      PUSHED_HEAD_SHA="$(get_pr_head_sha "${PR_NUM}" "${REPO}")"
       CI_CONCLUSION="$(get_pr_ci_conclusion "${PR_NUM}" "${REPO}" "${PUSHED_HEAD_SHA}")"
 
       case "${CI_CONCLUSION}" in
@@ -1839,7 +1826,7 @@ The pushed head is \`${PUSHED_HEAD_SHA:-unknown}\`. The agent could not verify a
             RUN_STATUS="succeeded"
           else
             RUN_STATUS="waiting"
-            merge_waiting_comment="Checks passed for PR #${PR_NUM}, but GitHub did not accept the merge yet. The PR remains open; repository rules or mergeability may need attention."
+            merge_waiting_comment="Checks passed for PR #${PR_NUM}, but publication was not authorized or GitHub rejected the merge. The PR remains open. ${MERGE_BLOCK_REASON:-Repository rules or mergeability may need attention.}"
             post_comment "${ISSUE_NUMBER}" "${REPO}" "$merge_waiting_comment"
           fi
           ;;

@@ -19,8 +19,9 @@ it.each(['merged', 'closed'] as const)('uses the original issue and exact key af
     exec 3>&1
     aws() { while [ "$1" != "--body" ]; do shift; done; cat "$2" >&3; }
     ARTIFACTS_BUCKET=test TASK_ID=task_12 TASK_MODE=issue REPO_SLUG=owner/repo \
-      PR_URL=https://github.com/owner/repo/pull/37 record_feedback_origin
-  `, '_', shell], { encoding: 'utf8' });
+      TASK_PAYLOAD="$TASK" PR_URL=https://github.com/owner/repo/pull/37 record_feedback_origin
+  `, '_', shell], { encoding: 'utf8', env: { ...process.env, TASK: JSON.stringify(task) } });
+  expect(JSON.parse(origin)).toMatchObject({ source_version: 1, source_number: 12, source_issue_numbers: [12], source_has_checklist: false });
   objects.set('feedback-origins/owner/repo/37.json', origin);
   objects.set('tasks/owner/repo/task_12/payload.json', JSON.stringify(task));
   const s3 = { send: async (cmd: GetObjectCommand | PutObjectCommand) => {
@@ -61,4 +62,34 @@ it.each(['merged', 'closed'] as const)('uses the original issue and exact key af
            KEY: key, OBJECT: objects.get(key) },
   });
   expect(loaded.match(/Issue twelve/g)).toHaveLength(1);
+});
+
+
+it('enrolled origin can be created only after a new issue PR, never reconstructed by redispatch', () => {
+  const result = (created: string, mode: string) => execFileSync('bash', ['-ec', `
+    source "$1"
+    exec 3>&1
+    aws() {
+      if [ "$1" = "s3" ]; then echo origin-missing >&3; return 1; fi
+      [ "$1" = s3api ] && [ "$2" = put-object ]
+      [ "$3" = --bucket ] && [ "$4" = durable ]
+      while [ "$1" != "--body" ]; do shift; done
+      cat "$2" >&3
+      [[ "$*" == *"--if-none-match *" ]]
+    }
+    status=0
+    ARTIFACTS_BUCKET=ephemeral WORKFLOW_ORIGINS_BUCKET=durable RATI_WORKFLOW_ENFORCED_REPOS=owner/repo \
+      NEW_PR_CREATED="$CREATED" TASK_MODE="$MODE" REPO_SLUG=owner/repo TASK_PAYLOAD="$TASK" \
+      PR_URL=https://github.com/owner/repo/pull/37 record_feedback_origin || status=$?
+    echo "status=$status"
+  `, '_', shell], { encoding: 'utf8', env: { ...process.env, TASK: JSON.stringify(task), CREATED: created, MODE: mode } });
+  const first = result('true', 'issue');
+  expect(first).toContain('"source_version":1');
+  expect(first).toContain('status=0');
+  for (const [created, mode] of [['false','issue'], ['true','pull_request']]) {
+    const redispatch = result(created, mode);
+    expect(redispatch).toContain('origin-missing');
+    expect(redispatch).not.toContain('"source_version":1');
+    expect(redispatch).not.toContain('status=0');
+  }
 });

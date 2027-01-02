@@ -6,6 +6,7 @@
  * the exported helper functions and dispatchSnapshot.
  */
 
+import { createHash } from "node:crypto";
 import {
   ClassifiedItem,
   ClassifiedSnapshot,
@@ -93,7 +94,7 @@ function makeItem(overrides: Partial<ClassifiedItem> = {}): ClassifiedItem {
     title: "Test PR",
     github_url: "https://github.com/owner/repo/pull/42",
     classification: "fake_failure",
-    head_sha: "abc123",
+    head_sha: "a".repeat(40),
     mergeable: true,
     check_runs_summary: {
       total: 3,
@@ -200,7 +201,23 @@ describe("unblocker dispatcher", () => {
   describe("fake failure action path", () => {
     it("merges PR and closes issue when checks green and hold elapsed", async () => {
       const item = makeItem({ classification: "fake_failure", is_pr: true });
-      fetchMock.mockResolvedValue(mockGithubResponse({ merged: true, sha: "deadbeef" }, 200));
+      const head = "a".repeat(40), base = "b".repeat(40), tree = "c".repeat(40), dir = "d".repeat(40);
+      const bytes = Buffer.from('{"version":1,"mode":"legacy-ci"}');
+      const blob = createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
+      s3Objects.set("feedback-origins/owner/repo/42.json", JSON.stringify({ repo_slug: "owner/repo", pr_number: 42, task_id: "fixture", task_mode: "pull_request", source_version: 1, source_number: 42, source_issue_numbers: [], source_has_checklist: false, source_body_digest: "a".repeat(64) }));
+      fetchMock.mockImplementation(async (input: any, init: any = {}) => {
+        const path = String(input);
+        if (path.endsWith("/pulls/42/merge")) return mockGithubResponse({ merged: true, sha: "deadbeef" });
+        if (path.endsWith("/pulls/42")) return mockGithubResponse({ number: 42, state: "open", draft: false, body: "Legacy PR without checklist", labels: [], head: { sha: head }, base: { sha: base, ref: "main", repo: { full_name: "owner/repo" } } });
+        if (path.endsWith("/branches/main")) return mockGithubResponse({ protected: false, commit: { sha: base } });
+        if (path.endsWith(`/git/commits/${base}`)) return mockGithubResponse({ sha: base, tree: { sha: tree } });
+        if (path.endsWith(`/git/trees/${tree}`)) return mockGithubResponse({ truncated: false, tree: [{ path: ".github", type: "tree", sha: dir }] });
+        if (path.endsWith(`/git/trees/${dir}`)) return mockGithubResponse({ truncated: false, tree: [{ path: "rati-workflow.json", type: "blob", mode: "100644", sha: blob }] });
+        if (path.endsWith(`/git/blobs/${blob}`)) return mockGithubResponse({ sha: blob, encoding: "base64", size: bytes.length, content: bytes.toString("base64") });
+        if (path.includes("/check-runs?")) return mockGithubResponse({ total_count: 1, check_runs: [{ name: "CI", head_sha: head, status: "completed", conclusion: "success" }] });
+        if (path.includes("/status?")) return mockGithubResponse({ total_count: 0, statuses: [] });
+        return mockGithubResponse({});
+      });
 
       const actions = await handleFakeFailure(item, "token", false, makeBudget(), 10);
 
@@ -212,6 +229,34 @@ describe("unblocker dispatcher", () => {
       const calls = captureFetchCalls(fetchMock);
       expect(calls.some((c) => c.url.includes("/pulls/42/merge") && c.method === "PUT")).toBe(true);
       expect(calls.some((c) => c.url.includes("/issues/42") && c.method === "PATCH" && c.body?.state === "closed")).toBe(true);
+    });
+
+    it("an enrolled repository cannot merge or close when durable origin is missing", async () => {
+      const oldList = process.env.RATI_WORKFLOW_ENFORCED_REPOS;
+      const oldBucket = process.env.WORKFLOW_ORIGINS_BUCKET;
+      process.env.RATI_WORKFLOW_ENFORCED_REPOS = "owner/repo";
+      process.env.WORKFLOW_ORIGINS_BUCKET = "durable-origin-fixture";
+      try {
+        const actions = await handleFakeFailure(makeItem(), "token", false, makeBudget(), 10);
+        expect(actions.find(a => a.action === "merge_pr")?.message).toContain("immutable task origin unavailable");
+        expect(actions.find(a => a.action === "close")).toBeUndefined();
+        expect(captureFetchCalls(fetchMock).some(c => c.method === "PUT" && c.url.includes("/merge"))).toBe(false);
+      } finally {
+        if (oldList === undefined) delete process.env.RATI_WORKFLOW_ENFORCED_REPOS; else process.env.RATI_WORKFLOW_ENFORCED_REPOS = oldList;
+        if (oldBucket === undefined) delete process.env.WORKFLOW_ORIGINS_BUCKET; else process.env.WORKFLOW_ORIGINS_BUCKET = oldBucket;
+      }
+    });
+
+    it("does not merge or close after current publication evidence is denied", async () => {
+      const item = makeItem({ classification: "fake_failure", is_pr: true });
+      // The stale collector snapshot says green, but the fresh GitHub reads fail.
+      fetchMock.mockResolvedValue(mockGithubResponse({}, 403));
+      const actions = await handleFakeFailure(item, "token", false, makeBudget(), 10);
+      expect(actions.find(a => a.action === "merge_pr")?.success).toBe(false);
+      expect(actions.find(a => a.action === "close")).toBeUndefined();
+      const calls = captureFetchCalls(fetchMock);
+      expect(calls.some(c => c.method === "PUT" && c.url.includes("/merge"))).toBe(false);
+      expect(calls.some(c => c.method === "PATCH" && c.body?.state === "closed")).toBe(false);
     });
 
     it("skips merge when checks are not green", async () => {

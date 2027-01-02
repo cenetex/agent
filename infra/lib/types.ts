@@ -316,6 +316,8 @@ export interface TaskEnvironment {
   TASK_PAYLOAD: string;
   /** GitHub installation token for API access */
   GITHUB_TOKEN: string;
+  /** Trusted control-plane app ID to enforce evaluator/publisher separation. */
+  GITHUB_PUBLISHER_APP_ID?: string;
   /** OpenRouter API key */
   OPENROUTER_API_KEY: string;
   /** S3 bucket for artifacts */

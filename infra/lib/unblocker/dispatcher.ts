@@ -1,3 +1,5 @@
+import { readMergeOrigin } from "../merge-origin";
+import { authorizeMerge } from "../../../agent/lib/merge-gate.cjs";
 /**
  * Unblocker Action Dispatcher Lambda
  *
@@ -444,7 +446,8 @@ async function mergePR(
   headSha: string | null,
   token: string,
   dryRun: boolean,
-  budget: ActionBudget
+  budget: ActionBudget,
+  publisherAppId?: number
 ): Promise<DispatcherAction | null> {
   if (budget.merges >= MAX_AUTO_MERGES) {
     budget.exceeded = true;
@@ -463,17 +466,21 @@ async function mergePR(
     };
   }
   try {
+    const gate = await authorizeMerge({ repo: repoSlug, prNumber: number, expectedHead: headSha, publisherAppId, publicationLane: "maintenance", origin: await readMergeOrigin(s3, process.env.WORKFLOW_ORIGINS_BUCKET ?? "", repoSlug, number) }, token);
+    if (!gate.allowed || !headSha) throw new Error(`Publication blocked: ${gate.reason}`);
     const body: Record<string, string> = {
       commit_title: `Auto-merge (unblocker): #${number}`,
       merge_method: "squash",
     };
-    if (headSha) body.sha = headSha;
-    await githubRequest(
+    body.sha = headSha;
+    const response = await githubRequest(
       `/repos/${repoSlug}/pulls/${number}/merge`,
       token,
       { method: "PUT", body: JSON.stringify(body) },
       [200]
     );
+    const result = await response.json() as { merged?: boolean };
+    if (result.merged !== true) throw new Error("GitHub did not report a merged PR");
     budget.merges++;
     return {
       repo_slug: repoSlug,
@@ -635,7 +642,8 @@ export async function handleFakeFailure(
   token: string,
   dryRun: boolean,
   budget: ActionBudget,
-  holdMinutes: number
+  holdMinutes: number,
+  publisherAppId?: number
 ): Promise<DispatcherAction[]> {
   const actions: DispatcherAction[] = [];
 
@@ -701,7 +709,8 @@ export async function handleFakeFailure(
     item.head_sha,
     token,
     dryRun,
-    budget
+    budget,
+    publisherAppId
   );
   if (mergeAction) actions.push(mergeAction);
 
@@ -977,7 +986,8 @@ export async function dispatchItem(
   token: string,
   dryRun: boolean,
   budget: ActionBudget,
-  holdMinutes: number
+  holdMinutes: number,
+  publisherAppId?: number
 ): Promise<DispatcherAction[]> {
   // Skip items already in the escalated state — the dispatcher ignores
   // them until either (a) human action moves the underlying issue out of
@@ -1034,7 +1044,7 @@ export async function dispatchItem(
 
   switch (item.classification) {
     case "fake_failure":
-      return handleFakeFailure(item, token, dryRun, budget, holdMinutes);
+      return handleFakeFailure(item, token, dryRun, budget, holdMinutes, publisherAppId);
     case "transient_retryable":
       return handleTransientRetryable(item, token, dryRun, budget);
     case "ci_real_failure":
@@ -1077,7 +1087,8 @@ export async function dispatchSnapshot(
   snapshot: ClassifiedSnapshot,
   tokenResolver: (repoSlug: string) => Promise<string>,
   enableResolver: (repoSlug: string, token: string) => Promise<boolean>,
-  holdMinutes: number = DEFAULT_HOLD_MINUTES
+  holdMinutes: number = DEFAULT_HOLD_MINUTES,
+  publisherAppId?: number
 ): Promise<DispatcherResult> {
   const actions: DispatcherAction[] = [];
   const counts: Record<Classification, number> = {
@@ -1108,7 +1119,7 @@ export async function dispatchSnapshot(
     const otherItems = items.filter((i) => i.classification !== "cascade_duplicate");
 
     for (const item of otherItems) {
-      const itemActions = await dispatchItem(item, token, dryRun, budget, holdMinutes);
+      const itemActions = await dispatchItem(item, token, dryRun, budget, holdMinutes, publisherAppId);
       actions.push(...itemActions);
       counts[item.classification] += itemActions.filter((a) => a.success && a.action !== "noop" && a.action !== "hold" && a.action !== "backoff" && a.action !== "freeze").length;
     }
@@ -1164,7 +1175,8 @@ export async function handler(): Promise<void> {
       snapshot,
       tokenResolver,
       isRepoEnabled,
-      holdMinutes
+      holdMinutes,
+      Number(appId)
     );
 
     console.log(
